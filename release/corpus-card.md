@@ -33,7 +33,7 @@ that memory.
     still wrong. There is no separate pass/fail marker.
 - `SHA256SUMS`: the SHA-256 of every file. The corpus digest is the SHA-256 of
   this file:
-  `a30747e18f9b1c2c6306cabadbf304fe2f1f3e9bb0379138e0e2f72bb1ed3fe4`.
+  `bf93d50dc264b20aea5469d1544f95a87e9f72729ab8043cf0e84132c68264c8`.
 
 The file names are opaque and in random order. The corpus does not include the
 map from names to tasks, and it does not include any verifier details.
@@ -42,10 +42,15 @@ map from names to tasks, and it does not include any verifier details.
 
 This is v1.2, with 800 trajectories. Compared with v1.1, it:
 
-- Adds more multi-turn trajectories with a simulated named user.
+- Adds more multi-turn trajectories with a simulated named user, using plain
+  user turns with no `ask_user` tool wrapper.
 - Updates some preference trajectories.
-- Records questions and replies as plain turns without `ask_user` tool wrappers.
 - Removes framing that reads like an eval.
+
+The `v1.2` tag was updated on December 1, 2026. The update rewords some user
+turns in the preference trajectories so they read more like a real requester.
+The earlier v1.2 digest was
+`a30747e18f9b1c2c6306cabadbf304fe2f1f3e9bb0379138e0e2f72bb1ed3fe4`.
 
 Earlier releases are tags:
 
