@@ -25,7 +25,7 @@ RELEASE_REPO = "letta-ai/frontier-memory-corpus"
 RELEASE_DIGESTS = {
     "v1.0": "c7d31214ed20af4f14f46c4b9a838ebc9aa35a9491dfbce0fa50f7aa456eedd1",
     "v1.1": "19346a3e46b022ed1def552f8e4f4c50030cefd3250a7a8e10676b46b370b763",
-    "v1.2": "60828ee630f1be53f05690c10d29e87b92da2062aceae5fb8f85db1dcd9f40ab",
+    "v1.2": "dd86d82af79b0a09a1403b2f1a690c38e4292af5b79aca7f7c4cbcc261cdcf82",
 }
 RELEASE_REVISION = "v1.2"
 RELEASE_SHA256 = RELEASE_DIGESTS[RELEASE_REVISION]
