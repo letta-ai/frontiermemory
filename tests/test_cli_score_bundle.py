@@ -302,15 +302,19 @@ def test_cma_native_flow_export_and_timeout(tmp_path, monkeypatch, status, cance
     assert len(bundle["problems"]) == 1 and "explicit review" in bundle["problems"][0]
 
 
-def test_harness_selects_the_hermes_adapter_for_each_stage(tmp_path, capsys):
+@pytest.mark.parametrize("harness,memory_agent,task_agent", [
+    ("hermes", "hermes:HermesLearn", "hermes:MemoryHermes"),
+    ("prime", "prime.dream_agent:PrimeRefine", "prime.task_agent:PrimeTask"),
+])
+def test_harness_selects_the_adapter_for_each_stage(tmp_path, capsys, harness, memory_agent, task_agent):
     make_corpus(tmp_path / "corpus")
-    assert main(["generate-memory", "--corpus", str(tmp_path / "corpus"), "--harness", "hermes",
+    assert main(["generate-memory", "--corpus", str(tmp_path / "corpus"), "--harness", harness,
                  "-m", "anthropic/claude-opus-5-5", "--build-dir", str(tmp_path / "build"),
                  "--dry-run"]) == 0
-    assert "-a frontier_memory.agents.hermes:HermesLearn" in capsys.readouterr().err
-    assert main(["run-tasks", "--harness", "hermes", "-m", "anthropic/claude-opus-5-5",
+    assert f"-a frontier_memory.agents.{memory_agent}" in capsys.readouterr().err
+    assert main(["run-tasks", "--harness", harness, "-m", "anthropic/claude-opus-5-5",
                  "--dry-run"]) == 0
-    assert "-a frontier_memory.agents.hermes:MemoryHermes" in capsys.readouterr().err
+    assert f"-a frontier_memory.agents.{task_agent}" in capsys.readouterr().err
 
 
 def test_a_registered_hosted_generator_is_dispatched_resolved_and_bundled(tmp_path, monkeypatch, capsys):
