@@ -1,0 +1,27 @@
+{
+  "providers": {
+    "anthropic": {
+      "models": [
+        {
+          "id": "claude-opus-5",
+          "name": "Claude Opus 5",
+          "api": "anthropic-messages",
+          "baseUrl": "https://api.anthropic.com",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          },
+          "input": ["text", "image"],
+          "cost": {"input": 5, "output": 25, "cacheRead": 0.5, "cacheWrite": 6.25},
+          "contextWindow": 1000000,
+          "maxTokens": 128000
+        }
+      ]
+    }
+  }
+}
