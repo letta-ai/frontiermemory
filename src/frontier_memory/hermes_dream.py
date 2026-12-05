@@ -152,14 +152,6 @@ def main(argv: list[str] | None = None) -> int:
         from run_agent import AIAgent
 
         route = provider_route(args.model)
-        # Preserve the existing DreamBench fix for this pinned Hermes release:
-        # it otherwise clamps Sol 6.1 max to xhigh, including in delegated turns.
-        if args.model == "openai/gpt-6.1-sol":
-            from agent import reasoning_effort
-            if "gpt-6.1-sol" not in reasoning_effort.GPT6_TIER_PREFIXES:
-                reasoning_effort.GPT6_TIER_PREFIXES = (*reasoning_effort.GPT6_TIER_PREFIXES, "gpt-6.1-sol")
-            if reasoning_effort.codex_supported_efforts(route["model"])[-1] != "max":
-                raise ValueError("pinned Hermes still clamps gpt-6.1-sol below max")
         declare_stateless_channel()
         prompt = build_learn_prompt(LEARN_REQUEST)
         (args.logs / "learn-prompt.md").write_text(prompt, encoding="utf-8")
