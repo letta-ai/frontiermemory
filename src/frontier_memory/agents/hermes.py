@@ -23,6 +23,31 @@ ACTOR_HOME = "/tmp/hermes"
 UV_VERSION = "0.11.21"
 
 
+# Both adapters and their delegated agents use the pinned editable checkout.
+_SOL_62_PATCH = r"""
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]) / "agent"
+effort_file = root / "reasoning_effort.py"
+context_file = root / "model_metadata.py"
+
+effort = effort_file.read_text()
+old = 'NO_DISABLE_TIER_PREFIXES: tuple[str, ...] = ("gpt-6.1-sol",)'
+new = 'NO_DISABLE_TIER_PREFIXES: tuple[str, ...] = ("gpt-6.1-sol", "gpt-6.2-sol")'
+assert effort.count(old) == 1 or effort.count(new) == 1, "unexpected Hermes effort registry"
+
+context = context_file.read_text()
+anchor = "DEFAULT_CONTEXT_LENGTHS = {"
+entry = anchor + '\n    "gpt-6.2-sol": 1050000,'
+assert context.count(anchor) == 1, "unexpected Hermes context registry"
+
+effort_file.write_text(effort.replace(old, new))
+if entry not in context:
+    context_file.write_text(context.replace(anchor, entry))
+"""
+
+
 async def install_runtime(agent, environment, *, task_agent: bool = False) -> None:
     """Use PR #413's fixed Hermes checkout and private Python for both stages."""
     if task_agent:
@@ -46,6 +71,9 @@ async def install_runtime(agent, environment, *, task_agent: bool = False) -> No
         f"-e '{REMOTE}/source[{extras}]'"
     )
     await agent.exec_as_root(environment, command=setup, timeout_sec=600 if task_agent else 360)
+    if agent.model_name == "openai/gpt-6.2-sol":
+        command = shlex.join([f"{REMOTE}/venv/bin/python", "-c", _SOL_62_PATCH, f"{REMOTE}/source"])
+        await agent.exec_as_root(environment, command=command)
 
 
 class HermesOptions(InstalledAgentOptions):
@@ -149,19 +177,6 @@ class MemoryHermes(HarborHermes):
 
     async def install(self, environment) -> None:
         await install_runtime(self, environment, task_agent=True)
-        if self.model_name == "openai/gpt-6.1-sol":
-            # CLI delegates run in this interpreter too. Preserve DreamBench's
-            # transport correction rather than merely recording requested max.
-            patch = (
-                "import pathlib,agent.reasoning_effort as r; p=pathlib.Path(r.__file__); t=p.read_text();"
-                "old='GPT6_TIER_PREFIXES: tuple[str, ...] = (\"gpt-6-sol\", \"gpt-6-luna\")';"
-                "new='GPT6_TIER_PREFIXES: tuple[str, ...] = (\"gpt-6-sol\", \"gpt-6.1-sol\", \"gpt-6-luna\")';"
-                "assert t.count(old)==1 or t.count(new)==1, 'unexpected Hermes effort registry';"
-                "p.write_text(t.replace(old,new));"
-                "import importlib; importlib.reload(r);"
-                "assert r.codex_supported_efforts('gpt-6.1-sol')[-1]=='max'"
-            )
-            await self.exec_as_root(environment, command=f"{REMOTE}/venv/bin/python -c {shlex.quote(patch)}")
 
     def _actor_config(self, model: str) -> str:
         config = yaml.safe_load(super()._build_config_yaml(model, self.options.max_turns))
