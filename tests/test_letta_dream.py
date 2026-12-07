@@ -37,6 +37,8 @@ import json, os, subprocess, sys, time
 args = sys.argv[1:]
 if args == ["--version"]:
     print("0.34.78 (Letta Code)"); sys.exit(0)
+if args == ["dream", "--help"]:
+    print(os.environ.get("FAKE_DREAM_HELP", "Usage: letta dream [options] <dir>")); sys.exit(0)
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "autoupdater": os.environ.get("DISABLE_AUTOUPDATER"),
                           "key": os.environ.get("LETTA_API_KEY")}) + "\n")
@@ -399,7 +401,7 @@ def test_workers_on_another_model_fail_the_dream(tmp_path, monkeypatch):
 
 def test_allowed_worker_models_replaces_the_default_set(tmp_path, monkeypatch):
     allowed = f"{ASTRA}, {OPUS}"
-    code, result, _, _, _ = run_driver(
+    code, result, calls, _, _ = run_driver(
         tmp_path,
         monkeypatch,
         model="deepseek-v4-1-flash",
@@ -407,6 +409,7 @@ def test_allowed_worker_models_replaces_the_default_set(tmp_path, monkeypatch):
         extra=["--allowed-worker-models", allowed],
     )
     assert code == 0, result["error"]
+    assert "--allowed-worker-models" not in calls[0]["args"]
     assert (
         result["allowed_worker_models"] == [OPUS, ASTRA]
         and result["disallowed_worker_models"] == []
@@ -420,6 +423,33 @@ def test_allowed_worker_models_replaces_the_default_set(tmp_path, monkeypatch):
         extra=["--allowed-worker-models", ASTRA],
     )
     assert code == 1 and result["disallowed_worker_models"] == [OPUS]
+
+
+def test_allowed_worker_models_forwarded_to_cli_only_when_supported(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv(
+        "FAKE_DREAM_HELP",
+        "Usage: letta dream [options] <dir>\n  --allowed-worker-models <models>",
+    )
+    # Newer LC + explicit allowlist -> flag forwarded to `letta dream`.
+    (tmp_path / "with_flag").mkdir()
+    code, result, calls, _, _ = run_driver(
+        tmp_path / "with_flag",
+        monkeypatch,
+        model="deepseek-v4-1-flash",
+        api=ROGUE_API,
+        extra=["--allowed-worker-models", f"{ASTRA}, {OPUS}"],
+    )
+    assert code == 0, result["error"]
+    idx = calls[0]["args"].index("--allowed-worker-models")
+    assert calls[0]["args"][idx + 1] == f"{OPUS},{ASTRA}"
+
+    # Newer LC + default (omitted) -> flag not passed (LC applies its own same-model default).
+    (tmp_path / "default").mkdir()
+    code, result, calls, _, _ = run_driver(tmp_path / "default", monkeypatch)
+    assert code == 0, result["error"]
+    assert "--allowed-worker-models" not in calls[0]["args"]
 
 
 def test_a_worker_model_that_cannot_be_read_fails_the_dream(tmp_path, monkeypatch):

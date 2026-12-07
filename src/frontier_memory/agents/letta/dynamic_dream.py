@@ -36,12 +36,29 @@ from .letta_api import (
 BACKEND = "letta-code-dream-dynamic"
 BUDGET_STOP = "Run cost budget reached"
 DREAM_USAGE = "Usage: letta dream"
+ALLOWED_WORKER_MODELS_FLAG = "--allowed-worker-models"
 WORKFLOWS_LOG = "letta-dream-workflows"
 
 
 def has_letta_dream(help_text: str) -> bool:
     """Check for the dream usage line, since general help also exits successfully."""
     return DREAM_USAGE in help_text
+
+
+def supports_allowed_worker_models(letta: str, env: dict[str, str]) -> bool:
+    """Return True when the installed Letta Code advertises ``--allowed-worker-models``."""
+    try:
+        probe = subprocess.run(
+            [letta, "dream", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return ALLOWED_WORKER_MODELS_FLAG in f"{probe.stdout}\n{probe.stderr}"
 
 
 def dream_command(
@@ -51,6 +68,7 @@ def dream_command(
     model: str,
     reasoning_effort: str | None = None,
     budget_usd: float | None = None,
+    allowed_worker_models: list[str] | None = None,
 ) -> list[str]:
     return [
         letta,
@@ -62,6 +80,11 @@ def dream_command(
         "json",
         *effort_flag(model, reasoning_effort),
         *(["--budget-usd", f"{budget_usd:g}"] if budget_usd is not None else []),
+        *(
+            [ALLOWED_WORKER_MODELS_FLAG, ",".join(allowed_worker_models)]
+            if allowed_worker_models
+            else []
+        ),
     ]
 
 
@@ -398,12 +421,18 @@ def run(
         "NO_COLOR": "1",
         "TMPDIR": str(tmp),
     }
+    cli_allowed = (
+        allowed_worker_models
+        if allowed_worker_models and supports_allowed_worker_models(letta, env)
+        else None
+    )
     command = dream_command(
         letta=letta,
         inputs=inputs,
         model=model,
         reasoning_effort=reasoning_effort,
         budget_usd=budget_usd,
+        allowed_worker_models=cli_allowed,
     )
     names = sorted(p.name for p in inputs.iterdir() if p.is_file())
     version = subprocess.run(
