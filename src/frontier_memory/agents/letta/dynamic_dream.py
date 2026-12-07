@@ -1,0 +1,445 @@
+"""Run ``letta dream`` on the Harbor corpus and collect its outputs.
+
+Export committed MemFS memory to ``/memory`` alongside the run's JSON result,
+Workflow journals, spending totals, and ATIF trajectory in the agent logs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from .letta_api import (
+    effort_flag,
+    index_missing_folders,
+    memfs_problems,
+    model_tier,
+    parse_json_object,
+    trajectory,
+)
+
+BACKEND = "letta-code-dream-dynamic"
+BUDGET_STOP = "Run cost budget reached"
+DREAM_USAGE = "Usage: letta dream"
+WORKFLOWS_LOG = "letta-dream-workflows"
+
+
+def has_letta_dream(help_text: str) -> bool:
+    """Check for the dream usage line, since general help also exits successfully."""
+    return DREAM_USAGE in help_text
+
+
+def dream_command(
+    *,
+    letta: str,
+    inputs: Path,
+    model: str,
+    reasoning_effort: str | None = None,
+    budget_usd: float | None = None,
+) -> list[str]:
+    return [
+        letta,
+        "dream",
+        str(inputs),
+        "--model",
+        model,
+        "--output-format",
+        "json",
+        *effort_flag(model, reasoning_effort),
+        *(["--budget-usd", f"{budget_usd:g}"] if budget_usd is not None else []),
+    ]
+
+
+def config_dir(env: dict[str, str]) -> Path:
+    """Letta Code's global config folder (``resolveGlobalConfigDir``)."""
+    override = (env.get("LETTA_CONFIG_DIR") or "").strip()
+    return (
+        Path(override) if override else Path(env.get("HOME") or Path.home()) / ".letta"
+    )
+
+
+def memory_checkout(config: Path, agent_id: str | None) -> Path | None:
+    """The dream agent's MemFS checkout; without an id (a killed run), the only agent there."""
+    agents = config / "agents"
+    if agent_id:
+        path = agents / agent_id / "memory"
+        return path if path.is_dir() else None
+    found = (
+        sorted(p for p in agents.glob("agent-*/memory") if (p / ".git").exists())
+        if agents.is_dir()
+        else []
+    )
+    return found[0] if len(found) == 1 else None
+
+
+def export_memory(source: Path, destination: Path) -> list[str]:
+    """Copy the memory tree without git state or any dot path; return the dot paths dropped."""
+    dropped = []
+    for path in sorted(source.rglob("*")):
+        rel = path.relative_to(source)
+        if not path.is_file() or path.is_symlink() or rel.parts[0] == ".git":
+            continue
+        if any(p.startswith(".") for p in rel.parts):
+            dropped.append(rel.as_posix())
+            continue
+        (destination / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, destination / rel)
+    return dropped
+
+
+def export_committed(checkout: Path, destination: Path) -> dict[str, Any]:
+    """Export the checkout's committed HEAD; report what was left uncommitted."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(checkout), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    head = git("rev-parse", "HEAD").strip()
+    uncommitted = [
+        line for line in git("status", "--porcelain").splitlines() if line.strip()
+    ]
+    with tempfile.TemporaryDirectory() as temp:
+        archive = Path(temp) / "head.tar"
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(checkout),
+                "archive",
+                "--format=tar",
+                "-o",
+                str(archive),
+                "HEAD",
+            ],
+            check=True,
+        )
+        tree = Path(temp) / "tree"
+        tree.mkdir()
+        with tarfile.open(archive) as tar:
+            tar.extractall(tree, filter="data")
+        destination.mkdir(parents=True, exist_ok=True)
+        dropped = export_memory(tree, destination)
+    return {"head": head, "uncommitted": uncommitted, "dropped_dot_paths": dropped}
+
+
+def workflow_spend(config: Path, copy_to: Path | None = None) -> dict[str, Any]:
+    """Totals over every Workflow journal: agent calls (workers) and decide() calls."""
+    totals = {
+        "executions": 0,
+        "agent_calls": 0,
+        "failed_agent_calls": 0,
+        "decisions": 0,
+        "cost_usd": 0.0,
+        "total_tokens": 0,
+    }
+    executions = config / "workflows" / "executions"
+    for journal in (
+        sorted(executions.glob("*/journal.jsonl")) if executions.is_dir() else []
+    ):
+        totals["executions"] += 1
+        if copy_to is not None:
+            target = copy_to / journal.parent.name
+            target.mkdir(parents=True, exist_ok=True)
+            for name in ("journal.jsonl", "script.js", "args.json"):
+                if (journal.parent / name).is_file():
+                    shutil.copy2(journal.parent / name, target / name)
+        for line in journal.read_text(errors="replace").splitlines():
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if isinstance(entry.get("outcome"), dict):
+                outcome = entry["outcome"]
+                totals["agent_calls"] += 1
+                totals["failed_agent_calls"] += bool(outcome.get("failed"))
+                totals["cost_usd"] += outcome.get("costUsd") or 0
+                totals["total_tokens"] += outcome.get("totalTokens") or 0
+            elif entry.get("kind") == "decision":
+                totals["decisions"] += 1
+                totals["cost_usd"] += entry.get("cost") or 0
+                totals["total_tokens"] += entry.get("totalTokens") or 0
+    totals["cost_usd"] = round(totals["cost_usd"], 6)
+    return totals
+
+
+def run_spend(tmp: Path) -> dict[str, Any] | None:
+    """The ``--budget-usd`` spend file (spent_usd, agent_usd, workflow_usd), if the run wrote one."""
+    for path in sorted(tmp.glob("letta-dream-spend-*.json")):
+        try:
+            return json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _run(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    stdout: Path,
+    stderr: Path,
+    timeout: float,
+) -> tuple[int | None, bool]:
+    """Run in its own process group, so a timeout also stops whatever Letta Code started."""
+    with stdout.open("wb") as out, stderr.open("wb") as err:
+        proc = subprocess.Popen(
+            command, cwd=cwd, env=env, stdout=out, stderr=err, start_new_session=True
+        )
+        try:
+            return proc.wait(timeout=timeout), False
+        except subprocess.TimeoutExpired:
+            for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 30)):
+                try:
+                    os.killpg(proc.pid, sig)
+                    return proc.wait(timeout=wait), True
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    continue
+            return None, True
+
+
+def run(
+    *,
+    inputs: Path,
+    output: Path,
+    work: Path,
+    logs: Path,
+    model: str,
+    letta: str = "letta",
+    reasoning_effort: str | None = None,
+    budget_usd: float | None = None,
+    timeout_sec: float,
+    environ: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    started = time.time()
+    work.mkdir(parents=True, exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)
+    tmp = work / "tmp"  # where `letta dream --budget-usd` keeps its spend file
+    tmp.mkdir(exist_ok=True)
+    env = {
+        **(environ if environ is not None else os.environ),
+        "DISABLE_AUTOUPDATER": "1",
+        "NO_COLOR": "1",
+        "TMPDIR": str(tmp),
+    }
+    command = dream_command(
+        letta=letta,
+        inputs=inputs,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        budget_usd=budget_usd,
+    )
+    names = sorted(p.name for p in inputs.iterdir() if p.is_file())
+    version = subprocess.run(
+        [letta, "--version"], env=env, capture_output=True, text=True, check=False
+    )
+
+    stdout, stderr = logs / "letta-dream.json", logs / "letta-dream.stderr"
+    returncode, timed_out = _run(
+        command, cwd=work, env=env, stdout=stdout, stderr=stderr, timeout=timeout_sec
+    )
+    text = stdout.read_text(errors="replace")
+    try:
+        payload = parse_json_object(text)
+    except json.JSONDecodeError:
+        payload = {}
+    budget_stop = BUDGET_STOP in text or BUDGET_STOP in stderr.read_text(
+        errors="replace"
+    )
+
+    config = config_dir(env)
+    agent_id = (
+        payload.get("agent_id") if isinstance(payload.get("agent_id"), str) else None
+    )
+    checkout = memory_checkout(config, agent_id)
+    errors = []
+    if timed_out:
+        errors.append(f"letta dream timed out after {timeout_sec:g} s")
+    elif returncode != 0 and not budget_stop:
+        tail = stderr.read_text(errors="replace").strip()[-500:]
+        errors.append(f"letta dream exited {returncode}: {tail}")
+    elif payload.get("is_error") or (
+        payload and payload.get("subtype") not in (None, "success")
+    ):
+        errors.append(
+            f"letta dream reported an error: {str(payload.get('result'))[:500]}"
+        )
+    export: dict[str, Any] = {}
+    generated: list[str] = []
+    if checkout is None:
+        errors.append(
+            "no MemFS checkout for the dream agent"
+            + (f" {agent_id}" if agent_id else "")
+        )
+    else:
+        try:
+            export = export_committed(checkout, output)
+            generated = index_missing_folders(output)
+        except (subprocess.CalledProcessError, OSError, tarfile.TarError) as exc:
+            errors.append(f"memory export failed: {exc}")
+    memory_files = (
+        sorted(
+            p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()
+        )
+        if output.is_dir()
+        else []
+    )
+    if not (output / "MEMORY.md").is_file():
+        errors.append("the dream left no committed MEMORY.md")
+
+    workflows = workflow_spend(config, logs / WORKFLOWS_LOG)
+    spend = run_spend(tmp)
+    error = "; ".join(errors) or None
+    result = {
+        "dream_backend": BACKEND,
+        "dreamer_model": model,
+        "reasoning_effort": reasoning_effort,
+        "model_tier": model_tier(model),
+        "budget_usd": budget_usd,
+        "command": command,
+        "letta_code": (version.stdout or "").strip() or None,
+        "n_trajectories": len(names),
+        "inputs_sha256": hashlib.sha256(
+            json.dumps(
+                {
+                    n: hashlib.sha256((inputs / n).read_bytes()).hexdigest()
+                    for n in names
+                },
+                sort_keys=True,
+            ).encode()
+        ).hexdigest(),
+        "timeout_sec": timeout_sec,
+        "elapsed_sec": round(time.time() - started, 1),
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "budget_stop": budget_stop,
+        "agent_id": agent_id,
+        "conversation_id": payload.get("conversation_id"),
+        "num_turns": payload.get("num_turns"),
+        "duration_ms": payload.get("duration_ms"),
+        "usage": payload.get("usage") or {},
+        "workflows": workflows,
+        "spend": spend,
+        # The spend file counts the orchestrator too; without a budget only the workers' cost is known.
+        "cost_usd": spend.get("spent_usd") if spend else None,
+        "worker_cost_usd": workflows["cost_usd"],
+        "memory_head": export.get("head"),
+        "uncommitted": export.get("uncommitted", []),
+        "dropped_dot_paths": export.get("dropped_dot_paths", []),
+        "generated_indexes": generated,
+        "memfs_problems": memfs_problems(output) if output.is_dir() else [],
+        "memory_files": memory_files,
+        "error": error,
+        "ok": error is None,
+    }
+    return result
+
+
+def write_trajectory(path: Path, result: dict[str, Any], final: str | None) -> None:
+    model = result["dreamer_model"]
+    steps: list[dict[str, Any]] = [
+        {
+            "source": "user",
+            "message": f"letta dream over {result['n_trajectories']} trajectories "
+            "in /evidence/inputs",
+        },
+        {
+            "source": "agent",
+            "model_name": model,
+            "message": final or result.get("error") or "",
+            "extra": {"workflows": result["workflows"]},
+        },
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            trajectory(
+                session_id=result.get("conversation_id") or "letta-dream-dynamic",
+                agent_name="frontier-memory-letta-dynamic-dream",
+                model=model,
+                steps=steps,
+                extra={"agent_id": result.get("agent_id"), "usage": result["usage"]},
+            ),
+            indent=2,
+        )
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--model", required=True, help="a Letta handle or catalog ID (opus-5.5-1m-max)"
+    )
+    parser.add_argument(
+        "--reasoning-effort", help="only for models whose ID has no effort tier"
+    )
+    parser.add_argument("--budget-usd", type=float)
+    parser.add_argument(
+        "--letta", default=os.environ.get("FRONTIER_MEMORY_LETTA_BIN", "letta")
+    )
+    parser.add_argument("--inputs", type=Path, default=Path("/evidence/inputs"))
+    parser.add_argument("--output", type=Path, default=Path("/memory"))
+    parser.add_argument("--work", type=Path, default=Path("/workspace/letta-dream"))
+    parser.add_argument("--logs", type=Path, required=True)
+    parser.add_argument("--result", type=Path, required=True)
+    parser.add_argument("--trajectory", type=Path)
+    parser.add_argument(
+        "--timeout", type=float, required=True, help="seconds for the whole dream"
+    )
+    args = parser.parse_args(argv)
+    try:
+        result = run(
+            inputs=args.inputs,
+            output=args.output,
+            work=args.work,
+            logs=args.logs,
+            model=args.model,
+            letta=args.letta,
+            reasoning_effort=args.reasoning_effort,
+            budget_usd=args.budget_usd,
+            timeout_sec=args.timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 - every failure is recorded in the result
+        result = {
+            "dream_backend": BACKEND,
+            "dreamer_model": args.model,
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "usage": {},
+            "workflows": {},
+            "n_trajectories": 0,
+        }
+    args.result.parent.mkdir(parents=True, exist_ok=True)
+    args.result.write_text(json.dumps(result, indent=2) + "\n")
+    if args.trajectory is not None:
+        final = None
+        try:
+            final = parse_json_object((args.logs / "letta-dream.json").read_text()).get(
+                "result"
+            )
+        except (OSError, json.JSONDecodeError):
+            pass
+        write_trajectory(
+            args.trajectory, result, final if isinstance(final, str) else None
+        )
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

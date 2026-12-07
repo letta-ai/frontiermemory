@@ -4,15 +4,15 @@ import shlex
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 
 from frontier_memory import claude_dream, hosted
 from frontier_memory.agents import DEFAULT_CLI_VERSIONS
 from frontier_memory.bundle import build_bundle
-from frontier_memory.cli import main, resolve_memory
+from frontier_memory.cli import MEMORY_AGENTS, TASK_AGENTS, main, resolve_memory
 from frontier_memory.corpus import write_sums
 from frontier_memory.memory import check_memory
 from frontier_memory.score import score_jobs
@@ -315,6 +315,45 @@ def test_harness_selects_the_adapter_for_each_stage(tmp_path, capsys, harness, m
     assert main(["run-tasks", "--harness", harness, "-m", "anthropic/claude-opus-5-5",
                  "--dry-run"]) == 0
     assert f"-a frontier_memory.agents.{task_agent}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("stage,adapters", [
+    ("generate-memory", MEMORY_AGENTS),
+    ("run-tasks", TASK_AGENTS),
+])
+@pytest.mark.parametrize("routing", ["alias", "module", "package"])
+@pytest.mark.parametrize("model,base_url,override,host", [
+    ("opus-5.5-1m-max", None, None, "api.letta.com"),
+    ("anthropic/claude-opus-5-5", "https://letta.example:8443/path", None, "letta.example"),
+    ("opus-5.5-1m-max", "https://letta.example", "proxy.example", "proxy.example"),
+])
+def test_letta_host_follows_the_harness(
+    tmp_path, monkeypatch, capsys, stage, adapters, routing, model, base_url, override, host,
+):
+    if base_url:
+        monkeypatch.setenv("LETTA_BASE_URL", base_url)
+    else:
+        monkeypatch.delenv("LETTA_BASE_URL", raising=False)
+    adapter = adapters["letta"]
+    package_adapter = f"frontier_memory.agents.letta:{adapter.split(':')[1]}"
+    harness = {"alias": "letta", "module": adapter, "package": package_adapter}[routing]
+    args = [stage, "--harness", harness, "-m", model, "--dry-run"]
+    if stage == "generate-memory":
+        make_corpus(tmp_path / "corpus")
+        args += ["--corpus", str(tmp_path / "corpus"), "--build-dir", str(tmp_path / "build")]
+    else:
+        args += ["--effort", "max", "--ak", "scoped_key=true"]
+    if override:
+        args += ["--allow-host", override]
+
+    assert main(args) == 0
+    command = next(line for line in capsys.readouterr().err.splitlines() if line.startswith("+ "))
+    argv = shlex.split(command[2:])
+    assert argv[argv.index("-a") + 1] == (package_adapter if routing == "package" else adapter)
+    assert argv[argv.index("-m") + 1] == model
+    assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "--allow-agent-host"] == [host]
+    if stage == "run-tasks":
+        assert "reasoning_effort=max" in argv and "scoped_key=true" in argv
 
 
 def test_a_registered_hosted_generator_is_dispatched_resolved_and_bundled(tmp_path, monkeypatch, capsys):
