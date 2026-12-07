@@ -60,8 +60,10 @@ open(os.path.join(memory, "uncommitted.md"), "w").write("lost\n")
 execution = os.path.join(config, "workflows", "executions", "wf-abc")
 os.makedirs(execution)
 with open(os.path.join(execution, "journal.jsonl"), "w") as journal:
-    for entry in ({"kind": "agent_started", "callIndex": 0, "conversationId": "c"},
-                  {"callIndex": 0, "label": "a", "prompt": "p", "outcome": {"failed": False, "costUsd": 1.25, "totalTokens": 1000}},
+    for entry in ({"kind": "agent_started", "callIndex": 0, "conversationId": "conv-w1"},
+                  {"kind": "agent_started", "callIndex": 1, "conversationId": "conv-w2"},
+                  {"callIndex": 0, "label": "a", "prompt": "p",
+                   "outcome": {"conversationId": "conv-w1", "failed": False, "costUsd": 1.25, "totalTokens": 1000}},
                   {"callIndex": 1, "label": "b", "prompt": "p", "outcome": {"failed": True, "costUsd": 0.5, "totalTokens": 200}},
                   {"kind": "decision", "model": "m", "cost": 0.25, "calibrated": True, "valid": True, "totalTokens": 50}):
         journal.write(json.dumps(entry) + "\n")
@@ -78,6 +80,20 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "du
 """
 
 
+OPUS, DEEPSEEK, ASTRA = (
+    "anthropic/claude-opus-5-5",
+    "lc-openrouter/deepseek/deepseek-v4.1-flash",
+    "openai/gpt-6.2-astra",
+)
+# The Letta API objects the driver reads: the dream's conversation and agent, and each worker's conversation.
+SAME_MODEL_API = {
+    "/v1/conversations/conv-1": {"model": OPUS},
+    "/v1/agents/agent-dream": {"model": OPUS},
+    "/v1/conversations/conv-w1": {"model": OPUS},
+    "/v1/conversations/conv-w2": {"model": OPUS},
+}
+
+
 def run_driver(
     tmp_path,
     monkeypatch,
@@ -86,7 +102,17 @@ def run_driver(
     model="anthropic/claude-opus-5-5",
     extra=(),
     timeout="600",
+    api=SAME_MODEL_API,
 ):
+    reads = []
+
+    def get(path):
+        reads.append(path)
+        if path not in api:
+            raise RuntimeError(f"Letta API GET {path} returned HTTP 404")
+        return api[path]
+
+    monkeypatch.setattr(dynamic_dream, "api_getter", lambda env: get)
     fake = tmp_path / "bin" / "letta"
     fake.parent.mkdir()
     fake.write_text(FAKE_LETTA.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
@@ -283,6 +309,14 @@ def test_driver_exports_committed_memory_and_records_usage_and_spend(
         and result["worker_cost_usd"] == 2.0
     )
     assert (logs / dynamic_dream.WORKFLOWS_LOG / "wf-abc" / "journal.jsonl").is_file()
+    # Workers inherited the dream's model; decide()'s fixed judge is reported, not checked.
+    assert (
+        result["worker_models"] == [OPUS] and result["disallowed_worker_models"] == []
+    )
+    assert result["allowed_worker_models"] == [OPUS] and result["decision_models"] == [
+        "m"
+    ]
+    assert result["worker_conversation_models"] == {"conv-w1": OPUS, "conv-w2": OPUS}
     trajectory = Trajectory.model_validate(
         json.loads((logs / "trajectory.json").read_text())
     )
@@ -323,6 +357,182 @@ def test_tiered_model_runs_without_an_effort_flag_and_cost_is_unknown_without_a_
         and result["cost_usd"] is None
         and result["worker_cost_usd"] == 2.0
     )
+
+
+# Worker models ---------------------------------------------------------------------------
+
+
+def test_catalog_id_dream_allows_workers_on_the_handle_it_resolved_to(
+    tmp_path, monkeypatch
+):
+    code, result, _, _, _ = run_driver(tmp_path, monkeypatch, model="opus-5.5-1m-max")
+    assert code == 0, result["error"]
+    assert result["dreamer_handle"] == OPUS
+    assert result["allowed_worker_models"] == [OPUS, "opus-5.5-1m-max"]
+    assert (
+        result["worker_models"] == [OPUS] and result["disallowed_worker_models"] == []
+    )
+
+
+# A DeepSeek dream whose Workflow script put workers on Opus and Astra.
+ROGUE_API = {
+    "/v1/conversations/conv-1": {"model": DEEPSEEK},
+    "/v1/conversations/conv-w1": {"model": OPUS},
+    "/v1/conversations/conv-w2": {"model": ASTRA},
+}
+
+
+def test_workers_on_another_model_fail_the_dream(tmp_path, monkeypatch):
+    code, result, _, output, _ = run_driver(
+        tmp_path, monkeypatch, model="deepseek-v4-1-flash", api=ROGUE_API
+    )
+    assert code == 1 and not result["ok"]
+    assert result["dreamer_handle"] == DEEPSEEK
+    assert result["worker_models"] == [OPUS, ASTRA]
+    assert result["disallowed_worker_models"] == [OPUS, ASTRA]
+    assert (
+        f"Workflow workers ran on models not allowed: {[OPUS, ASTRA]}"
+        in result["error"]
+    )
+    assert (output / "MEMORY.md").is_file()  # still exported, for inspection
+
+
+def test_allowed_worker_models_replaces_the_default_set(tmp_path, monkeypatch):
+    allowed = f"{ASTRA}, {OPUS}"
+    code, result, _, _, _ = run_driver(
+        tmp_path,
+        monkeypatch,
+        model="deepseek-v4-1-flash",
+        api=ROGUE_API,
+        extra=["--allowed-worker-models", allowed],
+    )
+    assert code == 0, result["error"]
+    assert (
+        result["allowed_worker_models"] == [OPUS, ASTRA]
+        and result["disallowed_worker_models"] == []
+    )
+    # Exactly that set: the dream's own model is not added to it.
+    (tmp_path / "again").mkdir()
+    code, result, _, _, _ = run_driver(
+        tmp_path / "again",
+        monkeypatch,
+        model=OPUS,
+        extra=["--allowed-worker-models", ASTRA],
+    )
+    assert code == 1 and result["disallowed_worker_models"] == [OPUS]
+
+
+def test_a_worker_model_that_cannot_be_read_fails_the_dream(tmp_path, monkeypatch):
+    api = {k: v for k, v in SAME_MODEL_API.items() if k != "/v1/conversations/conv-w2"}
+    code, result, _, _, _ = run_driver(tmp_path, monkeypatch, api=api)
+    assert (
+        code == 1
+        and "could not verify Workflow worker models: worker conv-w2" in result["error"]
+    )
+
+
+def test_a_journal_that_records_worker_models_needs_no_lookup(tmp_path):
+    journal = tmp_path / "workflows" / "executions" / "wf-1" / "journal.jsonl"
+    journal.parent.mkdir(parents=True)
+    journal.write_text(
+        "\n".join(
+            json.dumps(e)
+            for e in (
+                {"kind": "agent_started", "callIndex": 0, "conversationId": "conv-a"},
+                {
+                    "callIndex": 0,
+                    "label": "a",
+                    "prompt": "p",
+                    "model": ASTRA,
+                    "outcome": {"conversationId": "conv-a"},
+                },
+                {
+                    "kind": "tool_call",
+                    "toolName": "Read",
+                    "isError": False,
+                    "durationMs": 1,
+                },
+                {
+                    "kind": "decision",
+                    "model": "judge/m",
+                    "calibrated": True,
+                    "valid": True,
+                    "totalTokens": 1,
+                },
+            )
+        )
+    )
+    workers, decisions = dynamic_dream.workflow_workers(tmp_path)
+    assert workers == {"conv-a": ASTRA} and decisions == ["judge/m"]
+    checked = dynamic_dream.check_worker_models(
+        model=OPUS,
+        allowed=None,
+        workers=workers,
+        agent_id=None,
+        conversation_id=None,
+        get=lambda path: pytest.fail(path),
+    )
+    assert checked["disallowed_worker_models"] == [ASTRA]
+
+
+def test_a_dream_without_workers_reads_nothing():
+    checked = dynamic_dream.check_worker_models(
+        model="opus-5.5-1m-max",
+        allowed=None,
+        workers={},
+        agent_id="a",
+        conversation_id="c",
+        get=lambda path: pytest.fail(path),
+    )
+    assert checked["worker_models"] == [] and checked["worker_model_problems"] == []
+
+
+@pytest.mark.parametrize(
+    "record, handle",
+    [
+        ({"model": OPUS}, OPUS),
+        (
+            {
+                "model": "claude-opus-5-5",
+                "model_settings": {"provider_type": "anthropic"},
+            },
+            OPUS,
+        ),
+        (
+            {
+                "model": None,
+                "llm_config": {
+                    "model_endpoint_type": "openai",
+                    "model": "gpt-6.2-astra",
+                },
+            },
+            ASTRA,
+        ),
+        ({}, None),
+    ],
+)
+def test_model_handle_follows_letta_code(record, handle):
+    assert dynamic_dream.model_handle(record) == handle
+
+
+@pytest.mark.parametrize(
+    "value, models",
+    [
+        (None, None),
+        (f"{OPUS}, {ASTRA},", [OPUS, ASTRA]),
+        ([ASTRA, OPUS, OPUS], [OPUS, ASTRA]),
+    ],
+)
+def test_allowed_worker_models_parses_a_list_or_commas(value, models):
+    assert dynamic_dream.worker_models_list(value) == models
+
+
+@pytest.mark.parametrize(
+    "value, error", [(" , ", "empty"), ("opus-5.5-1m-max", "handles")]
+)
+def test_allowed_worker_models_must_be_handles(value, error):
+    with pytest.raises(ValueError, match=error):
+        dynamic_dream.worker_models_list(value)
 
 
 def test_budget_stop_with_committed_memory_is_a_finished_dream(tmp_path, monkeypatch):
@@ -666,6 +876,18 @@ def test_run_with_a_tiered_model_never_passes_an_effort(tmp_path, monkeypatch):
         "--reasoning-effort" not in call.args[1]
         and "--model opus-5.5-1m-max" in call.args[1]
     )
+
+
+def test_run_passes_allowed_worker_models_to_the_driver_only(tmp_path, monkeypatch):
+    call, _ = run_agent(
+        tmp_path, monkeypatch, {"ok": True}, allowed_worker_models=f"{OPUS},{ASTRA}"
+    )
+    assert f" --allowed-worker-models {OPUS},{ASTRA} " in call.args[1]
+    (tmp_path / "default").mkdir()
+    call, _ = run_agent(tmp_path / "default", monkeypatch, {"ok": True})
+    assert "--allowed-worker-models" not in call.args[1]
+    with pytest.raises(ValueError, match="handles"):
+        make_agent(tmp_path, allowed_worker_models="opus-5.5-1m-max")
 
 
 def test_failed_dream_fails_the_trial_with_its_error(tmp_path, monkeypatch):

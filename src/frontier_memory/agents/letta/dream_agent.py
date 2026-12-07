@@ -15,7 +15,7 @@ from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import NetworkMode
 from pydantic import AliasChoices, Field
 
-from .dynamic_dream import WORKFLOWS_LOG, has_letta_dream
+from .dynamic_dream import WORKFLOWS_LOG, has_letta_dream, worker_models_list
 from .letta_api import (
     DEFAULT_LETTA_BASE_URL,
     LETTA_CODE_VERSION,
@@ -44,6 +44,9 @@ class LettaDreamOptions(InstalledAgentOptions):
     budget_usd: float | None = (
         None  # `letta dream --budget-usd`: a spending cap for the whole dream
     )
+    # Letta handles the dream's Workflow workers may run on (a list, or comma-separated). Default: only the
+    # dream's own model. Checked after the dream from each worker's conversation; any other model fails it.
+    allowed_worker_models: list[str] | str | None = None
     # Harbor allows the memory agent 21600 s; leave time to export and collect.
     timeout_sec: float = 20700.0
 
@@ -68,6 +71,9 @@ class LettaDream(BaseInstalledAgent):
         effort_flag(self.model_name, self.options.reasoning_effort)
         if self.options.budget_usd is not None and self.options.budget_usd <= 0:
             raise ValueError("budget_usd must be positive")
+        self.allowed_worker_models = worker_models_list(
+            self.options.allowed_worker_models
+        )
         tgz = self.options.letta_code_tgz
         if tgz is not None:
             if not tgz.endswith(".tgz") or not Path(tgz).expanduser().is_file():
@@ -206,6 +212,11 @@ class LettaDream(BaseInstalledAgent):
                 *(
                     ["--budget-usd", f"{o.budget_usd:g}"]
                     if o.budget_usd is not None
+                    else []
+                ),
+                *(
+                    ["--allowed-worker-models", ",".join(self.allowed_worker_models)]
+                    if self.allowed_worker_models
                     else []
                 ),
                 "--work",

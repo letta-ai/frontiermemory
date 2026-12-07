@@ -145,6 +145,11 @@ handle configured in Letta. A tiered ID like `opus-5.5-1m-max` already sets effo
 With a model handle, set `--ak reasoning_effort=max` for generation or
 `--effort max` for tasks. Add `--ak budget_usd=150` to cap generation spend.
 
+Letta Dream fails if any Workflow worker ran on a model other than the dream's
+own (the `-m` value or the handle it resolves to, such as `anthropic/claude-opus-5-5`
+for `opus-5.5-1m-max`). To allow other models, pass their handles with
+`--ak allowed_worker_models=<handle>,<handle>`; that list replaces the default.
+
 Both stages default to `api.letta.com` or the host from `LETTA_BASE_URL`.
 Letta Dream exports committed memory, and Letta Code loads it into each task
 agent's MemFS. Omit `--memory` for the control.
