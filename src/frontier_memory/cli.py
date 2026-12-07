@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -21,8 +22,15 @@ from pathlib import Path
 
 from frontier_memory import claude_dream, hosted
 from frontier_memory.agents import DEFAULT_CLI_VERSIONS
+from frontier_memory.agents.letta.letta_api import DEFAULT_LETTA_BASE_URL, api_host
 from frontier_memory.bundle import build_bundle, dream_trial_dir
-from frontier_memory.corpus import RELEASE_REPO, RELEASE_REVISION, corpus_files, fetch_corpus, verify_corpus
+from frontier_memory.corpus import (
+    RELEASE_REPO,
+    RELEASE_REVISION,
+    corpus_files,
+    fetch_corpus,
+    verify_corpus,
+)
 from frontier_memory.dream_task import build_dream_task
 from frontier_memory.memory import check_memory
 from frontier_memory.score import format_score, score_jobs
@@ -48,11 +56,19 @@ TASK_AGENTS = {
     "claude-code": "frontier_memory.agents.claude_code:MemoryClaudeCode",
     "hermes": "frontier_memory.agents.hermes:MemoryHermes",
     "prime": "frontier_memory.agents.prime.task_agent:PrimeTask",
+    "letta": "frontier_memory.agents.letta.task_agent:LettaCodeTask",
 }
 MEMORY_AGENTS = {
     "hermes": "frontier_memory.agents.hermes:HermesLearn",
     "prime": "frontier_memory.agents.prime.dream_agent:PrimeRefine",
     "openai-sandbox-memory": "frontier_memory.agents.openai_sdk:OpenAISandboxMemory",
+    "letta": "frontier_memory.agents.letta.dream_agent:LettaDream",
+}
+LETTA_AGENTS = {
+    MEMORY_AGENTS["letta"],
+    TASK_AGENTS["letta"],
+    "frontier_memory.agents.letta:LettaDream",
+    "frontier_memory.agents.letta:LettaCodeTask",
 }
 # The APEX verifiers grade with an LLM judge. The tasks keep their original
 # Vertex judge for provenance; our results used this one. Other verifiers
@@ -100,10 +116,12 @@ def cmd_build_memory_task(args: argparse.Namespace) -> int:
     return 0
 
 
-def api_hosts(model: str, given: list[str]) -> list[str]:
-    """The hosts passed by hand, or the API host of the model's provider prefix."""
+def api_hosts(model: str, given: list[str], *, agent: str = "") -> list[str]:
+    """Resolve an explicit host list or the API endpoint used by this harness."""
     if given:
         return list(given)
+    if agent in LETTA_AGENTS:
+        return [api_host(os.environ.get("LETTA_BASE_URL") or DEFAULT_LETTA_BASE_URL)]
     return PROVIDER_HOSTS.get(model.split("/", 1)[0] if "/" in model else "", [])
 
 
@@ -151,7 +169,12 @@ def cmd_generate_memory(args: argparse.Namespace) -> int:
         return generator.run(args)
     task = (args.build_dir or Path("build")) / f"memory-task-{args.corpus.name}"
     digest = build_dream_task(args.corpus, task, args.corpus.name)
-    hosts = api_hosts(args.model, args.allow_host)
+    agent = MEMORY_AGENTS.get(args.agent, args.agent)
+    try:
+        hosts = api_hosts(args.model, args.allow_host, agent=agent)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     if not hosts:
         print(f"no known API host for model {args.model!r}; pass --allow-host", file=sys.stderr)
         return 2
@@ -164,7 +187,7 @@ def cmd_generate_memory(args: argparse.Namespace) -> int:
         agent_kwargs.append("disable_web_search=true")
     job_name = args.job_name or default_job_name("memory")
     command = [
-        "harbor", "run", "-p", str(task), "-a", MEMORY_AGENTS.get(args.agent, args.agent),
+        "harbor", "run", "-p", str(task), "-a", agent,
         "-m", args.model, "-e", HARBOR_ENVIRONMENTS.get(args.env, args.env or "docker"),
         "--jobs-dir", str(args.jobs_dir), "--job-name", job_name, "-y",
         *[arg for host in hosts for arg in ("--allow-agent-host", host)],
@@ -205,13 +228,18 @@ def cmd_run_tasks(args: argparse.Namespace) -> int:
     # The task agents run inside the task container. On tasks whose agent phase has no
     # network, Harbor turns these hosts into the only ones allowed; it ignores
     # them on tasks with internet.
-    hosts = api_hosts(args.model, args.allow_host)
+    agent = TASK_AGENTS.get(args.task_agent, args.task_agent)
+    try:
+        hosts = api_hosts(args.model, args.allow_host, agent=agent)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     # A custom adapter names its job after its class: tasks-<class>-<time>.
     label = args.task_agent if args.task_agent in TASK_AGENTS else args.task_agent.rpartition(":")[2].lower()
     job_name = args.job_name or default_job_name(f"tasks-{label}")
     command = [
         "harbor", "run", *(["-p", str(args.tasks)] if args.tasks else ["-d", TASKS_DATASET]),
-        "-a", TASK_AGENTS.get(args.task_agent, args.task_agent), "-m", args.model,
+        "-a", agent, "-m", args.model,
         "-e", HARBOR_ENVIRONMENTS.get(args.env, args.env), "-k", str(args.attempts), "--jobs-dir", str(args.jobs_dir), "--job-name", job_name, "-y",
         "--ve", f"GRADING_MODEL={GRADING_MODEL}",
         *[arg for host in hosts for arg in ("--allow-agent-host", host)],
@@ -285,7 +313,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "a Harbor agent name, or module:Class")
     p.add_argument("-m", "--model", required=True, help="memory model")
     p.add_argument("--allow-host", action="append", default=[],
-                   help="model API host the memory agent may reach (default: from the model's provider)")
+                   help="model API host the memory agent may reach (default: from the harness or model provider)")
     p.add_argument("--build-dir", type=Path, help="Harbor memory-task build directory (default: build)")
     harbor_options(p)
     p.set_defaults(func=cmd_generate_memory, env=None)
@@ -296,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"task-execution harness: {', '.join(sorted(TASK_AGENTS))}, or module:Class")
     p.add_argument("-m", "--model", required=True, help="task model")
     p.add_argument("--allow-host", action="append", default=[],
-                   help="API host the task agent may reach (default: from the model's provider)")
+                   help="API host the task agent may reach (default: from the harness or model provider)")
     p.add_argument("--memory", type=Path, help="memory folder or memory-generation job/trial folder; omit for no memory")
     p.add_argument("--effort", help="reasoning effort passed to the task agent")
     p.add_argument("-k", "--attempts", type=int, default=3)
