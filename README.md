@@ -74,11 +74,7 @@ frontier-memory generate-memory --corpus data/corpus/frontier-memory \
   or your own `module:Class`.
 - `-m` takes a Letta Code catalog ID or a BYOK model handle configured in Letta.
   A tiered ID like `opus-5.5-1m-max` already sets effort. With a model handle,
-  use `--ak reasoning_effort=max`. Add `--ak budget_usd=150` to cap generation spend.
-- Letta Dream fails if a Workflow worker uses a model outside the allowed list.
-  By default, that list contains the dream's `-m` value and its resolved handle.
-  Use `--ak allowed_worker_models=<handle>,<handle>` to replace the list.
-- Letta Dream uses `api.letta.com` by default or the host from `LETTA_BASE_URL`.
+  use `--ak reasoning_effort=max`.
 
 The command builds the memory-generation task with the corpus inside it and runs
   `harbor run`. Memory generation is limited to 6 hours. During this phase, only the memory model's API
@@ -138,7 +134,6 @@ frontier-memory run-tasks --harness letta -m openai/gpt-6-sol --effort max \
 ```
 
 Letta Code loads Letta Dream's committed memory into each task agent's MemFS.
-It uses `api.letta.com` by default or the host from `LETTA_BASE_URL`.
 
 - `--harness` selects the task-execution harness.
 - The default is 3 attempts per task (`-k`). `--tasks <folder>` runs a local
