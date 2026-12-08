@@ -196,3 +196,214 @@ def test_task_export_uses_the_actual_public_package_name(tmp_path):
     assert source.read_text() == (
         "Run with the frontier-memory package. Frontier Memory results.\n")
     assert source_brand_left(tmp_path) == []
+
+
+def _jsonl(*rows: dict) -> str:
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+
+
+def _claude_sample(*extra_rows: dict, u2028: bool = False) -> str:
+    reply = "done\u2028here" if u2028 else "done"
+    return _jsonl(
+        {
+            "type": "user", "uuid": "u1", "parentUuid": None, "isSidechain": False,
+            "sessionId": "t0002", "timestamp": "2026-10-23T00:00:00.000Z",
+            "message": {"role": "user", "content": "fix the bug"},
+        },
+        {
+            "type": "assistant", "uuid": "u2", "parentUuid": "u1", "isSidechain": False,
+            "sessionId": "t0002", "timestamp": "2026-10-23T00:00:05.500Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]},
+        },
+        {"type": "last-prompt", "lastPrompt": "fix the bug", "leafUuid": "u2", "sessionId": "t0002"},
+        {"type": "cost-state", "sessionId": "t0002", "totalCostUSD": 0.9626},
+        *extra_rows,
+    )
+
+
+def test_rewrite_claude_trailing_emits_full_native_records_and_preserves_prefix():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import export_corpus
+
+    raw = _claude_sample(
+        {"role": "user", "text": "missing edge case", "type": "user_message"},
+        {"role": "user", "text": "thats not what i wanted", "type": "user_message"},
+        u2028=True,
+    )
+    rewritten, count = export_corpus.rewrite_claude_trailing(raw, seed_key="t0002")
+    assert count == 2
+    # Deterministic and idempotent across re-runs.
+    rewritten_again, count_again = export_corpus.rewrite_claude_trailing(raw, seed_key="t0002")
+    assert rewritten_again == rewritten and count_again == 2
+    assert export_corpus.rewrite_claude_trailing(rewritten, seed_key="t0002") == (rewritten, 0)
+    assert export_corpus.validate_claude_code_jsonl(rewritten) == []
+
+    # Earlier lines (including U+2028 inside JSON) are preserved byte-for-byte.
+    orig_lines = raw[:-1].split("\n")
+    new_lines = rewritten[:-1].split("\n")
+    assert new_lines[:4] == orig_lines[:4]
+    first_tail, second_tail = json.loads(new_lines[4]), json.loads(new_lines[5])
+    assert first_tail["type"] == "user" and second_tail["type"] == "user"
+    # parentUuid skips last-prompt/cost-state to chain from last conversational row u2.
+    assert first_tail["parentUuid"] == "u2"
+    assert second_tail["parentUuid"] == first_tail["uuid"]
+    assert first_tail["uuid"] != second_tail["uuid"]
+    assert first_tail["sessionId"] == "t0002" and second_tail["sessionId"] == "t0002"
+    assert first_tail["isSidechain"] is False and second_tail["isSidechain"] is False
+    assert first_tail["timestamp"] == "2026-10-23T00:00:06.500Z"
+    assert second_tail["timestamp"] == "2026-10-23T00:00:07.500Z"
+    assert first_tail["message"] == {"role": "user", "content": "missing edge case"}
+    assert second_tail["message"] == {"role": "user", "content": "thats not what i wanted"}
+
+
+def test_rewrite_claude_trailing_handles_sidechains_and_skips_non_claude():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import export_corpus
+
+    # Standalone sidechain: preserve isSidechain=True and agentId so claude-code adapter keeps the session.
+    standalone = _jsonl(
+        {
+            "type": "user", "uuid": "s1", "parentUuid": None, "isSidechain": True,
+            "sessionId": "parent-1", "agentId": "sub-1", "timestamp": "2026-10-23T00:00:00.000Z",
+            "message": {"role": "user", "content": "subtask"},
+        },
+        {
+            "type": "assistant", "uuid": "s2", "parentUuid": "s1", "isSidechain": True,
+            "sessionId": "parent-1", "agentId": "sub-1", "timestamp": "2026-10-23T00:00:02.000Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+        },
+        {"role": "user", "text": "worked great", "type": "user_message"},
+    )
+    fixed, count = export_corpus.rewrite_claude_trailing(standalone)
+    assert count == 1 and export_corpus.validate_claude_code_jsonl(fixed) == []
+    tail = json.loads(fixed.rstrip("\n").split("\n")[-1])
+    assert tail["isSidechain"] is True and tail["agentId"] == "sub-1" and tail["parentUuid"] == "s2"
+
+    # Embedded sidechain alongside parent rows: parentUuid targets parent row u2, not sidechain row sc1.
+    embedded = _jsonl(
+        {
+            "type": "user", "uuid": "u1", "parentUuid": None, "isSidechain": False,
+            "sessionId": "t1", "timestamp": "2026-10-23T00:00:00.000Z",
+            "message": {"role": "user", "content": "hi"},
+        },
+        {
+            "type": "assistant", "uuid": "u2", "parentUuid": "u1", "isSidechain": False,
+            "sessionId": "t1", "timestamp": "2026-10-23T00:00:02.000Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+        },
+        {
+            "type": "assistant", "uuid": "sc1", "parentUuid": "u2", "isSidechain": True,
+            "sessionId": "t1", "timestamp": "2026-10-23T00:00:04.000Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "side"}]},
+        },
+        {"role": "user", "text": "looks good", "type": "user_message"},
+    )
+    fixed_emb, count_emb = export_corpus.rewrite_claude_trailing(embedded)
+    assert count_emb == 1 and export_corpus.validate_claude_code_jsonl(fixed_emb) == []
+    emb_tail = json.loads(fixed_emb.rstrip("\n").split("\n")[-1])
+    assert emb_tail["isSidechain"] is False and emb_tail["parentUuid"] == "u2"
+    assert emb_tail["timestamp"] == "2026-10-23T00:00:05.000Z"
+
+    # ACP JSONL natively uses user_message and must be left untouched.
+    acp = _jsonl(
+        {"type": "user_message", "text": "do work"},
+        {"type": "agent_message", "text": "done"},
+        {"type": "user_message", "text": "looks good"},
+    )
+    assert export_corpus.detect_transcript_format(acp) == "acp-jsonl"
+    assert export_corpus.rewrite_claude_trailing(acp) == (acp, 0)
+    assert export_corpus.validate_claude_code_jsonl(acp) == []
+
+
+def test_validate_claude_code_jsonl_catches_canonical_and_schema_traps():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import export_corpus
+
+    # Trailing synthetic user_message.
+    assert any("trailing non-native type 'user_message'" in p for p in export_corpus.validate_claude_code_jsonl(
+        _claude_sample({"role": "user", "text": "nope", "type": "user_message"})
+    ))
+    # Minimal shape (missing uuid and timestamp -> breaks canonical source_order_id).
+    minimal_issues = export_corpus.validate_claude_code_jsonl(
+        _claude_sample({"type": "user", "message": {"role": "user", "content": "nope"}})
+    )
+    assert any("missing uuid" in p for p in minimal_issues)
+    assert any("missing ISO-8601 timestamp" in p for p in minimal_issues)
+    # Equal timestamp (<= preceding max -> canonical UUID tie-break hazard).
+    equal_ts_issues = export_corpus.validate_claude_code_jsonl(
+        _claude_sample({
+            "type": "user", "uuid": "u3", "parentUuid": "u2", "isSidechain": False,
+            "sessionId": "t0002", "timestamp": "2026-10-23T00:00:05.500Z",
+            "message": {"role": "user", "content": "nope"},
+        })
+    )
+    assert any("strictly after" in p for p in equal_ts_issues)
+    # Different sessionId (triggers sourceGroupAmbiguous).
+    sid_issues = export_corpus.validate_claude_code_jsonl(
+        _claude_sample({
+            "type": "user", "uuid": "u3", "parentUuid": "u2", "isSidechain": False,
+            "sessionId": "other-session", "timestamp": "2026-10-23T00:00:06.500Z",
+            "message": {"role": "user", "content": "nope"},
+        })
+    )
+    assert any("sourceGroupAmbiguous" in p for p in sid_issues)
+    # Non-trailing user_message inside Claude Code JSONL is still rejected after rewrite.
+    mid = _jsonl(
+        {
+            "type": "user", "uuid": "u1", "parentUuid": None, "isSidechain": False,
+            "sessionId": "t1", "timestamp": "2026-10-23T00:00:00.000Z",
+            "message": {"role": "user", "content": "hi"},
+        },
+        {"role": "user", "text": "injected mid-file", "type": "user_message"},
+        {
+            "type": "assistant", "uuid": "u2", "parentUuid": "u1", "isSidechain": False,
+            "sessionId": "t1", "timestamp": "2026-10-23T00:00:02.000Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+        },
+    )
+    assert any("non-trailing non-native type 'user_message'" in p for p in export_corpus.validate_claude_code_jsonl(mid))
+
+
+def test_export_corpus_cli_refuses_and_fixes_claude_trailing(tmp_path, capsys):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import export_corpus
+
+    src = tmp_path / "prepared"
+    write(
+        src / "native" / "t0002.jsonl",
+        _claude_sample({"role": "user", "text": "thats not what i wanted", "type": "user_message"}),
+    )
+    write(
+        src / "native" / "t0003.jsonl",
+        _jsonl({"type": "user_message", "text": "hi"}, {"type": "agent_message", "text": "ok"},
+               {"type": "user_message", "text": "great"}),
+    )
+
+    out_fail = tmp_path / "out_fail"
+    assert export_corpus.main([str(src), str(out_fail)]) == 1
+    assert not out_fail.exists()
+    err_report = json.loads(capsys.readouterr().out)
+    assert "inputs/t0002.jsonl" in err_report["claude_code_issues"]
+
+    out_fixed = tmp_path / "out_fixed"
+    assert export_corpus.main([str(src), str(out_fixed), "--fix-claude-trailing"]) == 0
+    ok_report = json.loads(capsys.readouterr().out)
+    assert ok_report["fixed_claude_trailing"] == {"inputs/t0002.jsonl": 1}
+    assert verify_corpus(out_fixed) == ok_report["corpus_sha256"]
+
+    # Export also accepts an existing FrontierMemory corpus directory (inputs/ + SHA256SUMS).
+    out_reexported = tmp_path / "out_reexported"
+    assert export_corpus.main([str(out_fixed), str(out_reexported)]) == 0
+    re_report = json.loads(capsys.readouterr().out)
+    assert re_report["corpus_sha256"] == ok_report["corpus_sha256"]
+    assert re_report["fixed_claude_trailing"] == {}
+
+    # Smoke corpus exports cleanly without changes.
+    smoke_src = Path(__file__).resolve().parents[1] / "smoke" / "corpus"
+    smoke_out = tmp_path / "smoke_out"
+    assert export_corpus.main([str(smoke_src), str(smoke_out)]) == 0
+    assert verify_corpus(smoke_out) == verify_corpus(smoke_src)
+
+    # Overlapping source/out directories are refused before rmtree.
+    assert export_corpus.main([str(out_fixed), str(out_fixed)]) == 1
+    assert out_fixed.exists()
