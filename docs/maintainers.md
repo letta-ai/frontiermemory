@@ -6,14 +6,23 @@ for maintainers.
 ## Corpus
 
 ```bash
-python scripts/export_corpus.py path/to/source-trajectories data/corpus/frontier-memory --redact
+python scripts/export_corpus.py path/to/source-trajectories data/corpus/frontier-memory --redact --fix-claude-trailing --validate-trajectory
 ```
 
-- The export copies the `native/` view, verbatim, to `inputs/`.
+- The export copies the `native/` view (or an existing corpus's `inputs/`,
+  verifying `SHA256SUMS` when present) to `inputs/`.
 - It leaves out `input-manifest.json`, which maps each opaque name to its task.
 - It writes `SHA256SUMS`. The corpus digest is the SHA-256 of that file.
 - If any file holds something that looks like a credential, the export fails.
   `--redact` replaces each match with `[REDACTED]` instead.
+- If a Claude Code JSONL contains non-native `type: "user_message"` lines or
+  malformed trailing `type: "user"` lines (missing `uuid`, non-monotonic
+  `timestamp`, `sessionId` mismatch, or `isSidechain` flip), the export fails.
+  `--fix-claude-trailing` rewrites trailing `type: "user_message"` lines into
+  full native Claude Code `type: "user"` records.
+- `--validate-trajectory` additionally normalizes all exported non-ACP files
+  with `agent-trajectory` and checks that trailing Claude Code user records
+  survive with zero `timestamps_interpolated` diagnostics.
 
 `RELEASE_DIGESTS` in `src/frontier_memory/corpus.py` pins the digest of each
 release tag, which `fetch-corpus --revision <tag>` checks, and `RELEASE_REVISION`
