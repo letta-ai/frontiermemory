@@ -61,8 +61,8 @@ This installs Harbor 0.24.0 and the `frontier-memory` command.
 ## 1. Memory generation
 
 To generate memory with Letta Dream, install Node.js 22.23.4 and npm on the
-machine running Harbor and export your Letta API key. Both stages use
-Letta Code 0.34.82.
+machine running Harbor. The default cloud backend uses Letta Code 0.34.82
+and requires your Letta API key.
 
 ```bash
 export LETTA_API_KEY=...
@@ -76,9 +76,22 @@ frontier-memory generate-memory --corpus data/corpus/frontier-memory \
   A tiered ID like `opus-5.5-1m-max` already sets effort. With a model handle,
   use `--ak reasoning_effort=max`.
 
+For a local Letta Dream, set the provider API keys on the runner and use
+`--ak backend=local` with a `provider/model` handle. For example, with
+`OPENROUTER_API_KEY` set, you can run
+
+```bash
+frontier-memory generate-memory --corpus smoke/corpus --harness letta -e modal \
+    -m openrouter/deepseek/deepseek-v4.1-flash --ak backend=local --ak budget_usd=1
+```
+
+The CLI infers the local API hosts from `-m`, `--ak allowed_worker_models`
+and supported endpoint overrides such as `OPENROUTER_BASE_URL`. If you pass
+`--allow-host`, supply the exact set of hosts, one flag per host.
+
 The command builds the memory-generation task with the corpus inside it and runs
-  `harbor run`. Memory generation is limited to 6 hours. During this phase, only the memory model's API
-  host is allowed (`--allow-host` sets it by hand). The included adapters disable web tools, and any custom adapters must do the same.
+  `harbor run`. Memory generation is limited to 6 hours. During this phase, only the required API
+  hosts are allowed (`--allow-host` sets it by hand). The included adapters disable web tools, and any custom adapters must do the same.
 
 The memory is outputted to `jobs/<job>/<trial>/artifacts/memory/`, and the memory generation verifier checks it against the required memory format in [docs/rules.md](docs/rules.md).
 

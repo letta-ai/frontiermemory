@@ -14,7 +14,7 @@ import pytest
 from harbor.models.task.config import NetworkMode, NetworkPolicy
 from harbor.models.trajectories import Trajectory
 
-from frontier_memory.agents.letta import dynamic_dream
+from frontier_memory.agents.letta import dynamic_dream, letta_api
 from frontier_memory.agents.letta.dream_agent import (
     LETTA_CODE_TGZ,
     REMOTE,
@@ -949,3 +949,265 @@ def test_export_of_a_checkout_without_commits_fails_cleanly(tmp_path):
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     with pytest.raises(subprocess.CalledProcessError):
         dynamic_dream.export_committed(checkout, tmp_path / "out")
+
+
+def test_local_options_and_command(tmp_path):
+    kwargs = {"logs_dir": tmp_path, "model_name": "openai/gpt-6.2-sol"}
+    cloud = LettaDream(**kwargs)
+    assert cloud.options.backend == "cloud"
+    assert "--backend" not in cloud.driver_command()
+    with pytest.raises(ValueError, match="backend"):
+        LettaDream(**kwargs, backend="invalid")
+    for model in ("opus-5.5-1m-max", "unknown/model", "openai/"):
+        with pytest.raises(ValueError, match="provider/model"):
+            LettaDream(logs_dir=tmp_path, model_name=model, backend="local")
+    with pytest.raises(ValueError, match="provider/model"):
+        LettaDream(**kwargs, backend="local", allowed_worker_models="unknown/b")
+    agent = LettaDream(**kwargs, backend="local")
+    assert agent.version() == "0.34.103"
+    assert "--backend local" in agent.driver_command()
+    assert LettaDream(**kwargs, backend="local", version="0.35.0").version() == "0.35.0"
+    command = dynamic_dream.dream_command(
+        letta="letta",
+        backend="local",
+        inputs=tmp_path,
+        model=agent.model_name,
+        reasoning_effort="high",
+        budget_usd=5,
+        allowed_worker_models=["google_ai/gemini"],
+    )
+    assert command == [
+        "letta",
+        "dream",
+        str(tmp_path),
+        "--backend",
+        "local",
+        "--model",
+        agent.model_name,
+        "--output-format",
+        "json",
+        "--reasoning-effort",
+        "high",
+        "--budget-usd",
+        "5",
+        "--allowed-worker-models",
+        "google_ai/gemini",
+    ]
+
+
+@pytest.mark.parametrize(
+    "model,key,host,override",
+    [
+        ("anthropic/a", "ANTHROPIC_API_KEY", "api.anthropic.com", None),
+        ("openai/a", "OPENAI_API_KEY", "api.openai.com", None),
+        (
+            "google_ai/a",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+            "generativelanguage.googleapis.com",
+            "GOOGLE_GENERATIVE_AI_BASE_URL",
+        ),
+        (
+            "google/a",
+            "GEMINI_API_KEY",
+            "generativelanguage.googleapis.com",
+            "GOOGLE_GENERATIVE_AI_BASE_URL",
+        ),
+        ("google_vertex/a", "GOOGLE_CLOUD_API_KEY", "aiplatform.googleapis.com", None),
+        ("xai/a", "XAI_API_KEY", "api.x.ai", None),
+        (
+            "openrouter/p/a",
+            "OPENROUTER_API_KEY",
+            "openrouter.ai",
+            "OPENROUTER_BASE_URL",
+        ),
+        ("zai/a", "ZHIPU_API_KEY", "api.z.ai", "ZAI_CODING_BASE_URL"),
+        ("moonshot/a", "MOONSHOT_API_KEY", "api.moonshot.ai", "MOONSHOT_BASE_URL"),
+        ("deepseek/a", "DEEPSEEK_API_KEY", "api.deepseek.com", None),
+    ],
+)
+def test_local_provider(model, key, host, override):
+    providers = letta_api.local_providers([model])
+    assert letta_api.local_endpoints(providers, {}.get) == ({host}, {})
+    assert letta_api.local_credentials(providers, {key: "test"}.get) == {key: "test"}
+    if override:
+        env = {override: "https://Gateway.Example:443/api"}
+        assert letta_api.local_endpoints(providers, env.get) == (
+            {"gateway.example"},
+            env,
+        )
+        with pytest.raises(ValueError, match=override) as exc:
+            letta_api.local_endpoints(providers, {override: "https://secret@host"}.get)
+        assert "secret" not in str(exc.value)
+
+
+def test_local_runner_checks_exact_hosts_and_forwards_only_needed_keys(
+    tmp_path, monkeypatch
+):
+    agent = LettaDream(
+        logs_dir=tmp_path,
+        model_name="anthropic/a",
+        backend="local",
+        allowed_worker_models="google_ai/b,openrouter/p/c,google_ai/d",
+    )
+    env = {
+        "OPENROUTER_BASE_URL": "https://router.test/v1",
+        "ANTHROPIC_API_KEY": "private",
+        "OPENAI_API_KEY": "unused",
+        "LETTA_BASE_URL": "https://unused.test",
+    }
+    monkeypatch.setattr(agent, "_get_env", env.get)
+    environment = SimpleNamespace(download_dir=AsyncMock(), download_file=AsyncMock())
+    hosts = ["api.anthropic.com", "generativelanguage.googleapis.com", "router.test"]
+    for mode, allowed in [
+        (NetworkMode.PUBLIC, []),
+        (NetworkMode.NO_NETWORK, []),
+        (NetworkMode.ALLOWLIST, hosts[:-1]),
+        (NetworkMode.ALLOWLIST, hosts + ["api.letta.com"]),
+    ]:
+        environment.network_policy = NetworkPolicy(
+            network_mode=mode, allowed_hosts=allowed
+        )
+        with pytest.raises(RuntimeError, match="allowlist") as exc:
+            agent.check_network(environment)
+        assert all(f"--allow-host {host}" in str(exc.value) for host in hosts)
+    environment.network_policy = NetworkPolicy(
+        network_mode=NetworkMode.ALLOWLIST, allowed_hosts=hosts
+    )
+    agent.exec_as_root = AsyncMock()
+    agent.exec_as_agent = AsyncMock()
+    context = SimpleNamespace(metadata={})
+    with pytest.raises(RuntimeError) as exc:
+        asyncio.run(agent.run("", environment, context))
+    assert "GEMINI_API_KEY" in str(exc.value) and "OPENROUTER_API_KEY" in str(exc.value)
+    assert "private" not in str(exc.value)
+    agent.exec_as_root.assert_not_called()
+    env.update(
+        GEMINI_API_KEY="g",
+        GOOGLE_GENERATIVE_AI_API_KEY="unused",
+        OPENROUTER_API_KEY="r",
+    )
+    (tmp_path / "letta-dream-result.json").write_text('{"ok": true}')
+    asyncio.run(agent.run("", environment, context))
+    passed = agent.exec_as_agent.call_args.kwargs["env"]
+    assert {
+        k: v for k, v in passed.items() if k.endswith(("_API_KEY", "_BASE_URL"))
+    } == {
+        "ANTHROPIC_API_KEY": "private",
+        "GEMINI_API_KEY": "g",
+        "OPENROUTER_API_KEY": "r",
+        "OPENROUTER_BASE_URL": "https://router.test/v1",
+    }
+
+
+@pytest.mark.parametrize("version", ["0.34.98 (Letta Code)", "unknown", ""])
+def test_old_or_unidentified_local_cli_rejected(version):
+    with pytest.raises(RuntimeError, match="0.34.99"):
+        dynamic_dream.require_local_dream(version)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "default",
+        "missing",
+        "unknown",
+        "disallowed",
+        "malformed",
+        "unjournaled",
+        "missing_id",
+        "conflict",
+        "solo",
+    ],
+)
+def test_local_driver_verifies_workers_and_exports_head(tmp_path, monkeypatch, case):
+    config = tmp_path / "config"
+    store = config / "lc-local-backend" if case == "default" else tmp_path / "store"
+    env = {
+        "LETTA_CONFIG_DIR": str(config),
+        "LETTA_API_KEY": "unused",
+        "LETTA_BASE_URL": "unused",
+    }
+    env["OPENAI_API_KEY"] = "mock-provider-secret"
+    if case != "default":
+        env["LETTA_LOCAL_BACKEND_DIR"] = str(store)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    checkout = store / "memfs/agent-local-dream/memory"
+    checkout.mkdir(parents=True)
+    (checkout / "MEMORY.md").write_text("# Memory\ncommitted\n")
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.name=d", "-c", "user.email=d@x", "commit", "-qm", "dream"],
+    ):
+        subprocess.run(["git", *args], cwd=checkout, check=True)
+    (checkout / "MEMORY.md").write_text("uncommitted")
+    journal = config / "workflows/executions/wf/journal.jsonl"
+    journal.parent.mkdir(parents=True)
+    worker = "local-conv-worker"
+    entry = {"kind": "agent_started", "callIndex": 0, "conversationId": worker}
+    if case == "missing_id":
+        del entry["conversationId"]
+    if case == "conflict":
+        entry["model"] = "openai/a"
+    journal.write_text("broken" if case == "malformed" else json.dumps(entry))
+    if case in ("unjournaled", "solo"):
+        journal.unlink()
+    model = "openai/a" if case == "default" else "anthropic/b"
+    if case in ("disallowed", "unjournaled"):
+        model = "openai/a"
+    if case not in ("missing", "solo"):
+        record = store / "conversations/encoded/conversation.json"
+        record.parent.mkdir(parents=True)
+        record.write_text(
+            json.dumps(
+                {
+                    "id": worker,
+                    "agent_id": None,
+                    "parent_agent_id": "agent-local-dream",
+                    "model": None if case == "unknown" else model,
+                }
+            )
+        )
+
+    def fake_run(command, *, env, stdout, stderr, **kwargs):
+        assert "LETTA_API_KEY" not in env and "LETTA_BASE_URL" not in env
+        assert "--backend" in command
+        stdout.write_text('{"agent_id":"agent-local-dream","subtype":"success"}')
+        stderr.write_text("provider echoed mock-provider-secret")
+        return 0, False
+
+    monkeypatch.setattr(dynamic_dream, "_run", fake_run)
+    monkeypatch.setattr(
+        dynamic_dream, "api_getter", lambda _: pytest.fail("Cloud lookup")
+    )
+    cli = tmp_path / "letta"
+    cli.write_text(
+        "#!/bin/sh\necho '0.34.99 (Letta Code) --allowed-worker-models --prompt-file'\n"
+    )
+    cli.chmod(0o755)
+    result = dynamic_dream.run(
+        backend="local",
+        inputs=inputs,
+        work=tmp_path / "work",
+        logs=tmp_path / "logs",
+        output=tmp_path / "out",
+        model="openai/a",
+        timeout_sec=5,
+        environ=env,
+        letta=str(cli),
+        allowed_worker_models=None if case == "default" else ["anthropic/b"],
+    )
+    assert (
+        "mock-provider-secret" not in (tmp_path / "logs/letta-dream.stderr").read_text()
+    )
+    assert result["ok"] == (case in ("ok", "default", "solo")), result
+    assert (tmp_path / "out/MEMORY.md").read_text() == "# Memory\ncommitted\n"
+    assert not (tmp_path / "out/.git").exists()
+    if case in ("disallowed", "unjournaled"):
+        assert result["disallowed_worker_models"] == ["openai/a"]
+    if case == "solo":
+        assert result["worker_conversation_models"] == {}
+    elif result["ok"]:
+        assert result["worker_conversation_models"] == {worker: model}

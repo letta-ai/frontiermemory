@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import BaseInstalledAgent
@@ -19,10 +19,14 @@ from .dynamic_dream import WORKFLOWS_LOG, has_letta_dream, worker_models_list
 from .letta_api import (
     DEFAULT_LETTA_BASE_URL,
     LETTA_CODE_VERSION,
+    LOCAL_DREAM_VERSION,
     TSX_VERSION,
     api_host,
     effort_flag,
     install_letta_code,
+    local_credentials,
+    local_endpoints,
+    local_providers,
 )
 
 REMOTE = "/opt/frontier-memory-letta"
@@ -33,6 +37,7 @@ LETTA_CODE_TGZ = "/tmp/letta-code.tgz"
 
 
 class LettaDreamOptions(InstalledAgentOptions):
+    backend: Literal["cloud", "local"] = "cloud"
     version: str | None = LETTA_CODE_VERSION
     # An `npm pack` tarball on the Harbor runner, installed instead of the npm release (for
     # unreleased builds). `pkg_tgz` is accepted as another name.
@@ -54,8 +59,9 @@ class LettaDreamOptions(InstalledAgentOptions):
 class LettaDream(BaseInstalledAgent):
     """Run ``letta dream`` on the Harbor corpus with optional Workflow workers.
 
-    The container needs ``LETTA_API_KEY`` to create the dream agent.
-    The agent phase must allow the Letta API host.
+    Cloud needs LETTA_API_KEY and the Letta API host. With --ak backend=local,
+    use provider/model handles, set their API keys on the runner and allow
+    exactly their API hosts (e.g. -m openai/gpt-6.2-sol --allow-host api.openai.com).
     """
 
     capabilities = AgentCapabilities(atif=True)
@@ -74,6 +80,12 @@ class LettaDream(BaseInstalledAgent):
         self.allowed_worker_models = worker_models_list(
             self.options.allowed_worker_models
         )
+        if self.options.backend == "local":
+            self.providers = local_providers(
+                [self.model_name, *(self.allowed_worker_models or [])]
+            )
+            if not self.options.version:
+                self.options.version = self._version = LOCAL_DREAM_VERSION
         tgz = self.options.letta_code_tgz
         if tgz is not None:
             if not tgz.endswith(".tgz") or not Path(tgz).expanduser().is_file():
@@ -171,7 +183,17 @@ class LettaDream(BaseInstalledAgent):
         return where[0]
 
     def check_network(self, environment: BaseEnvironment) -> str:
-        """The agent phase must reach the Letta API host and nothing else; return that host."""
+        """Check the exact set of hosts before forwarding any credentials."""
+        if self.options.backend == "local":
+            hosts, _ = local_endpoints(self.providers, self._get_env)
+            policy = environment.network_policy
+            allowed = {h.lower().rstrip(".") for h in policy.allowed_hosts}
+            if policy.network_mode != NetworkMode.ALLOWLIST or allowed != hosts:
+                flags = " ".join(f"--allow-host {host}" for host in sorted(hosts))
+                raise RuntimeError(
+                    f"Local Letta Dream needs network_mode allowlist with exactly {flags}"
+                )
+            return ",".join(sorted(hosts))
         host = api_host(self.base_url())
         policy = environment.network_policy
         if policy.network_mode != NetworkMode.ALLOWLIST:
@@ -204,6 +226,7 @@ class LettaDream(BaseInstalledAgent):
                 f"{RUNNER_PACKAGE}.dynamic_dream",
                 "--model",
                 self.model_name,
+                *(["--backend", "local"] if o.backend == "local" else []),
                 *(
                     ["--reasoning-effort", o.reasoning_effort]
                     if o.reasoning_effort
@@ -236,9 +259,17 @@ class LettaDream(BaseInstalledAgent):
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
         host = self.check_network(environment)
-        key = self._get_env("LETTA_API_KEY")
-        if not key:
-            raise RuntimeError("LETTA_API_KEY is required on the Harbor runner")
+        if self.options.backend == "local":
+            _, overrides = local_endpoints(self.providers, self._get_env)
+            credentials = {
+                **overrides,
+                **local_credentials(self.providers, self._get_env),
+            }
+        else:
+            key = self._get_env("LETTA_API_KEY")
+            if not key:
+                raise RuntimeError("LETTA_API_KEY is required on the Harbor runner")
+            credentials = {"LETTA_API_KEY": key, "LETTA_BASE_URL": self.base_url()}
         logs = self.environment_logs_dir.as_posix()
         local = Path(self.logs_dir)
         local.mkdir(parents=True, exist_ok=True)
@@ -254,8 +285,7 @@ class LettaDream(BaseInstalledAgent):
                 cwd="/workspace",
                 env={
                     "PYTHONPATH": REMOTE,
-                    "LETTA_API_KEY": key,
-                    "LETTA_BASE_URL": self.base_url(),
+                    **credentials,
                     "DISABLE_AUTOUPDATER": "1",
                     "NO_COLOR": "1",
                     # Agent phase only: under the allowlist an uncached npm/npx fetch fails at once

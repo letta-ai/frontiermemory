@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -68,12 +69,14 @@ def dream_command(
     model: str,
     reasoning_effort: str | None = None,
     budget_usd: float | None = None,
+    backend: str = "cloud",
     allowed_worker_models: list[str] | None = None,
 ) -> list[str]:
     return [
         letta,
         "dream",
         str(inputs),
+        *(["--backend", "local"] if backend == "local" else []),
         "--model",
         model,
         "--output-format",
@@ -96,9 +99,11 @@ def config_dir(env: dict[str, str]) -> Path:
     )
 
 
-def memory_checkout(config: Path, agent_id: str | None) -> Path | None:
+def memory_checkout(
+    config: Path, agent_id: str | None, *, store: Path | None = None
+) -> Path | None:
     """The dream agent's MemFS checkout; without an id (a killed run), the only agent there."""
-    agents = config / "agents"
+    agents = store / "memfs" if store is not None else config / "agents"
     if agent_id:
         path = agents / agent_id / "memory"
         return path if path.is_dir() else None
@@ -224,7 +229,9 @@ def worker_models_list(value: list[str] | str | None) -> list[str] | None:
     return models
 
 
-def workflow_workers(config: Path) -> tuple[dict[str, str | None], list[str]]:
+def workflow_workers(
+    config: Path, *, errors: list[str] | None = None
+) -> tuple[dict[str, str | None], list[str]]:
     """Each Workflow worker's conversation, with the model its journal records, and decide()'s models.
 
     Letta Code 0.34.82 records no model for ``agent()`` calls, only each worker's conversation id
@@ -238,12 +245,15 @@ def workflow_workers(config: Path) -> tuple[dict[str, str | None], list[str]]:
     for journal in (
         sorted(executions.glob("*/journal.jsonl")) if executions.is_dir() else []
     ):
+        started = set()
         for line in journal.read_text(errors="replace").splitlines():
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
-                continue
+                entry = None
             if not isinstance(entry, dict):
+                if errors is not None:
+                    errors.append("invalid local Workflow journal entry")
                 continue
             if entry.get("kind") == "decision":
                 if isinstance(entry.get("model"), str):
@@ -260,13 +270,77 @@ def workflow_workers(config: Path) -> tuple[dict[str, str | None], list[str]]:
                 or entry.get("resumedConversationId")
             )
             if not isinstance(conversation, str) or not conversation:
+                if errors is not None and (
+                    entry.get("kind") == "agent_started"
+                    or entry.get("callIndex") not in started
+                ):
+                    errors.append("local Workflow worker has no conversation ID")
                 continue
+            if errors is not None and entry.get("kind") == "agent_started":
+                started.add(entry.get("callIndex"))
             model = entry.get("model") or outcome.get("model")
             if isinstance(model, str) and model:
                 workers[conversation] = model
             else:
                 workers.setdefault(conversation, None)
     return workers, sorted(decisions)
+
+
+def local_workers(
+    store: Path, agent_id: str | None, workers: dict[str, str | None], errors: list[str]
+) -> dict[str, str | None]:
+    """Join journal IDs to LocalStore records, including starts without outcomes.
+
+    Also audit agent-free children whose journal write was interrupted. A journal
+    model alone is insufficient evidence of the model persisted by the SDK.
+    """
+    found: dict[str, str | None] = dict.fromkeys(workers)
+    for path in (store / "conversations").glob("*/conversation.json"):
+        try:
+            record = json.loads(path.read_text())
+            conversation = record["id"]
+            if not isinstance(conversation, str) or not conversation:
+                raise ValueError
+        except (ValueError, KeyError, TypeError, OSError):
+            errors.append(
+                "could not verify Workflow worker models: invalid local conversation"
+            )
+            continue
+        child = (
+            agent_id
+            and record.get("parent_agent_id") == agent_id
+            and record.get("agent_id") is None
+        )
+        if conversation not in workers and not child:
+            continue
+        model = record.get("model")
+        if not isinstance(model, str) or "/" not in model:
+            errors.append(f"worker {conversation} has no local model handle")
+            continue
+        if workers.get(conversation) not in (None, model) or found.get(
+            conversation
+        ) not in (None, model):
+            errors.append(f"conflicting models for worker {conversation}")
+        found[conversation] = model
+    return found
+
+
+def redact_provider_keys(path: Path, env: dict[str, str]) -> None:
+    """Keep credentials echoed by provider errors out of collected logs and results."""
+    original = data = path.read_bytes()
+    for name, value in env.items():
+        if name.endswith("_API_KEY") and value:
+            data = data.replace(value.encode(), b"[REDACTED]")
+    if data != original:
+        path.write_bytes(data)
+
+
+def require_local_dream(version: str) -> None:
+    # --backend is a headless passthrough, absent from dream --help. The
+    # first release with local dream and local Workflow SDK support was 0.34.99.
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", version)
+    if not match or tuple(map(int, match.groups())) < (0, 34, 99):
+        raise RuntimeError("letta dream --backend local requires Letta Code >= 0.34.99")
 
 
 def model_handle(record: dict[str, Any]) -> str | None:
@@ -301,7 +375,7 @@ def check_worker_models(
     """
     problems: list[str] = []
     dreamer_handle = model if "/" in model else None
-    if workers and allowed is None:
+    if workers and allowed is None and get is not None:
         for path in (
             [f"/v1/conversations/{conversation_id}"] if conversation_id else []
         ) + ([f"/v1/agents/{agent_id}"] if agent_id else []):
@@ -320,7 +394,8 @@ def check_worker_models(
     for conversation, recorded in sorted(workers.items()):
         if recorded is None:
             try:
-                recorded = model_handle(get(f"/v1/conversations/{conversation}"))
+                if get is not None:
+                    recorded = model_handle(get(f"/v1/conversations/{conversation}"))
             except Exception as exc:  # noqa: BLE001 - recorded below
                 problems.append(f"worker {conversation}: {exc}")
                 continue
@@ -406,6 +481,7 @@ def run(
     reasoning_effort: str | None = None,
     budget_usd: float | None = None,
     timeout_sec: float,
+    backend: str = "cloud",
     allowed_worker_models: list[str] | None = None,
     environ: dict[str, str] | None = None,
     get: Any = None,
@@ -421,17 +497,23 @@ def run(
         "NO_COLOR": "1",
         "TMPDIR": str(tmp),
     }
+    if backend == "local":
+        env.pop("LETTA_API_KEY", None)
+        env.pop("LETTA_BASE_URL", None)
     cli_allowed = (
         allowed_worker_models
         if allowed_worker_models and supports_allowed_worker_models(letta, env)
         else None
     )
+    if backend == "local" and allowed_worker_models and not cli_allowed:
+        raise RuntimeError("local Letta Code must support --allowed-worker-models")
     command = dream_command(
         letta=letta,
         inputs=inputs,
         model=model,
         reasoning_effort=reasoning_effort,
         budget_usd=budget_usd,
+        backend=backend,
         allowed_worker_models=cli_allowed,
     )
     names = sorted(p.name for p in inputs.iterdir() if p.is_file())
@@ -439,10 +521,16 @@ def run(
         [letta, "--version"], env=env, capture_output=True, text=True, check=False
     )
 
+    if backend == "local":
+        require_local_dream(version.stdout if version.returncode == 0 else "")
+
     stdout, stderr = logs / "letta-dream.json", logs / "letta-dream.stderr"
     returncode, timed_out = _run(
         command, cwd=work, env=env, stdout=stdout, stderr=stderr, timeout=timeout_sec
     )
+    if backend == "local":
+        for path in (stdout, stderr):
+            redact_provider_keys(path, env)
     text = stdout.read_text(errors="replace")
     try:
         payload = parse_json_object(text)
@@ -456,7 +544,10 @@ def run(
     agent_id = (
         payload.get("agent_id") if isinstance(payload.get("agent_id"), str) else None
     )
-    checkout = memory_checkout(config, agent_id)
+    store = None
+    if backend == "local":
+        store = Path(env.get("LETTA_LOCAL_BACKEND_DIR") or config / "lc-local-backend")
+    checkout = memory_checkout(config, agent_id, store=store)
     errors = []
     if timed_out:
         errors.append(f"letta dream timed out after {timeout_sec:g} s")
@@ -493,14 +584,22 @@ def run(
         errors.append("the dream left no committed MEMORY.md")
 
     workflows = workflow_spend(config, logs / WORKFLOWS_LOG)
-    workers, decision_models = workflow_workers(config)
+    workers, decision_models = workflow_workers(
+        config, errors=errors if store else None
+    )
+    if store is not None:
+        for path in (logs / WORKFLOWS_LOG).glob("*/*"):
+            if path.is_file():
+                redact_provider_keys(path, env)
+        parent = agent_id or (checkout.parent.name if checkout else None)
+        workers = local_workers(store, parent, workers, errors)
     models = check_worker_models(
         model=model,
         allowed=allowed_worker_models,
         workers=workers,
         agent_id=agent_id,
         conversation_id=payload.get("conversation_id"),
-        get=get or api_getter(env),
+        get=None if store else get or api_getter(env),
     )
     if models["disallowed_worker_models"]:
         errors.append(
@@ -591,6 +690,7 @@ def write_trajectory(path: Path, result: dict[str, Any], final: str | None) -> N
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--backend", choices=("cloud", "local"), default="cloud")
     parser.add_argument(
         "--model", required=True, help="a Letta handle or catalog ID (opus-5.5-1m-max)"
     )
@@ -627,6 +727,7 @@ def main(argv: list[str] | None = None) -> int:
             reasoning_effort=args.reasoning_effort,
             budget_usd=args.budget_usd,
             timeout_sec=args.timeout,
+            backend=args.backend,
             allowed_worker_models=args.allowed_worker_models,
         )
     except Exception as exc:  # noqa: BLE001 - every failure is recorded in the result
