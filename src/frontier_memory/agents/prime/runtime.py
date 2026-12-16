@@ -201,10 +201,15 @@ def seed_file_command(staged: str, name: str) -> str:
 
 def copy_child_sessions_command(sessions_dir: str) -> str:
     """Agent user: ``prime_refine.copy_child_sessions`` in shell, for task images without Python."""
+    # POSIX sh + find works with BSD cp and in images without Python or GNU tar.
+    copy = (
+        'set -e; dest=$1; shift; for src do '
+        'mkdir -p "$dest/${src%/*}"; cp "$src" "$dest/$src"; done'
+    )
     return (
         f'cd "{AGENT_DIR}/session-artifacts" 2>/dev/null || exit 0; '
-        f'find . -name "*.jsonl" ! -name semantic-edges.jsonl -type f '
-        f"-exec cp --parents {{}} {shlex.quote(sessions_dir + '/children')}/ \\;"
+        'find . -name "*.jsonl" ! -name semantic-edges.jsonl -type f '
+        f"-exec sh -c {shlex.quote(copy)} sh {shlex.quote(sessions_dir + '/children')} {{}} +"
     )
 
 
