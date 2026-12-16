@@ -359,6 +359,10 @@ def test_copy_child_sessions(tmp_path):
     assert not (tmp_path / "empty").exists()
 
 
+@pytest.mark.skipif(
+    subprocess.run(["cp", "--parents", "--version"], capture_output=True).returncode != 0,
+    reason="needs GNU cp (--parents), as in the Linux task images; BSD cp on macOS lacks it",
+)
 def test_copy_child_sessions_command_matches(tmp_path):
     home = tmp_path / "home"
     write_child(home / ".prime" / "agent")
