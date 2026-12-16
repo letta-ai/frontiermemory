@@ -186,10 +186,11 @@ def cmd_generate_memory(args: argparse.Namespace) -> int:
                                                  for k in agent_kwargs):
         agent_kwargs.append("disable_web_search=true")
     job_name = args.job_name or default_job_name("memory")
+    jobs_dir = args.jobs_dir.expanduser().resolve()
     command = [
         "harbor", "run", "-p", str(task), "-a", agent,
         "-m", args.model, "-e", HARBOR_ENVIRONMENTS.get(args.env, args.env or "docker"),
-        "--jobs-dir", str(args.jobs_dir), "--job-name", job_name, "-y",
+        "--jobs-dir", str(jobs_dir), "--job-name", job_name, "-y",
         *[arg for host in hosts for arg in ("--allow-agent-host", host)],
         *[arg for kwarg in agent_kwargs for arg in ("--ak", kwarg)],
         *args.harbor_args,
@@ -197,7 +198,7 @@ def cmd_generate_memory(args: argparse.Namespace) -> int:
     print(json.dumps({"corpus_sha256": digest, "allowed_hosts": hosts}), file=sys.stderr)
     code = run_harbor(command, args.dry_run)
     if code == 0 and not args.dry_run:
-        print(f"memory: {resolve_memory(args.jobs_dir / job_name)}")
+        print(f"memory: {resolve_memory(jobs_dir / job_name)}")
     return code
 
 
@@ -237,11 +238,19 @@ def cmd_run_tasks(args: argparse.Namespace) -> int:
     # A custom adapter names its job after its class: tasks-<class>-<time>.
     label = args.task_agent if args.task_agent in TASK_AGENTS else args.task_agent.rpartition(":")[2].lower()
     job_name = args.job_name or default_job_name(f"tasks-{label}")
+    jobs_dir = args.jobs_dir.expanduser().resolve()
+    # Docker cold builds (e.g. build-word2vec-pipeline) can exceed 600 s.
+    # Preserve user overrides and keep execution, verifier, and agent setup limits unchanged.
+    timeout = "--environment-build-timeout-multiplier"
+    explicit = any(a.partition("=")[0] in {timeout, "--timeout-multiplier"} for a in args.harbor_args)
+    build_args = [timeout, "3.0"] if not explicit and args.env == "docker" else []
     command = [
         "harbor", "run", *(["-p", str(args.tasks)] if args.tasks else ["-d", TASKS_DATASET]),
         "-a", agent, "-m", args.model,
-        "-e", HARBOR_ENVIRONMENTS.get(args.env, args.env), "-k", str(args.attempts), "--jobs-dir", str(args.jobs_dir), "--job-name", job_name, "-y",
+        "-e", HARBOR_ENVIRONMENTS.get(args.env, args.env), "-k", str(args.attempts),
+        "--jobs-dir", str(jobs_dir), "--job-name", job_name, "-y",
         "--ve", f"GRADING_MODEL={GRADING_MODEL}",
+        *build_args,
         *[arg for host in hosts for arg in ("--allow-agent-host", host)],
         *[arg for kwarg in agent_kwargs for arg in ("--ak", kwarg)],
         *args.harbor_args,
