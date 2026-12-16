@@ -804,7 +804,7 @@ def node_install_command() -> str:
         "set -euo pipefail; arch=$(uname -m); "
         'case "$arch" in x86_64) node_arch=x64 ;; aarch64|arm64) node_arch=arm64 ;; '
         "*) echo unsupported arch $arch >&2; exit 1 ;; esac; "
-        f"curl -fsSL https://nodejs.org/dist/{NODE_VERSION}/node-{NODE_VERSION}-linux-${{node_arch}}.tar.xz "
+        f"curl -fsSL --retry 5 https://nodejs.org/dist/{NODE_VERSION}/node-{NODE_VERSION}-linux-${{node_arch}}.tar.xz "
         "-o /tmp/node.tar.xz; tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; "
         "rm -f /tmp/node.tar.xz; node --version"
     )
@@ -824,9 +824,22 @@ async def install_letta_code(
         )
         if (installed.stdout or "").split(" ")[0].strip() == version:
             return
-    await agent.ensure_system_dependencies(
-        environment, ("curl", "git", "xz", "build_tools", "python3")
-    )
+    # A mirror sync can invalidate package URLs. Refresh the indexes on retry
+    # without changing apt settings for the task itself.
+    delays = (5, 15)
+    for attempt in range(len(delays) + 1):
+        try:
+            await agent.ensure_system_dependencies(
+                environment, ("curl", "git", "xz", "build_tools", "python3")
+            )
+            break
+        except RuntimeError as error:
+            if attempt == len(delays) or not str(error).startswith(
+                "Command failed (exit 100): apt-get update && apt-get install "
+            ):
+                raise
+            await asyncio.sleep(delays[attempt])
+
     await agent.exec_as_root(
         environment, f"bash -lc {shlex.quote(node_install_command())}", timeout_sec=600
     )
