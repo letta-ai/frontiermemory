@@ -64,10 +64,10 @@ MEMORY_AGENTS = {
     "openai-sandbox-memory": "frontier_memory.agents.openai_sdk:OpenAISandboxMemory",
     "letta": "frontier_memory.agents.letta.dream_agent:LettaDream",
 }
+LETTA_DREAM_AGENTS = {MEMORY_AGENTS["letta"], "frontier_memory.agents.letta:LettaDream"}
 LETTA_AGENTS = {
-    MEMORY_AGENTS["letta"],
+    *LETTA_DREAM_AGENTS,
     TASK_AGENTS["letta"],
-    "frontier_memory.agents.letta:LettaDream",
     "frontier_memory.agents.letta:LettaCodeTask",
 }
 # The APEX verifiers grade with an LLM judge. The tasks keep their original
@@ -116,10 +116,25 @@ def cmd_build_memory_task(args: argparse.Namespace) -> int:
     return 0
 
 
-def api_hosts(model: str, given: list[str], *, agent: str = "") -> list[str]:
-    """Resolve an explicit host list or the API endpoint used by this harness."""
+def api_hosts(
+    model: str, given: list[str], *, agent: str = "", ak: list[str] | None = None,
+) -> list[str]:
+    """Resolve explicit hosts or the endpoints used by the selected harness."""
     if given:
         return list(given)
+    if agent in LETTA_DREAM_AGENTS:
+        from harbor.cli.utils import parse_kwargs
+
+        options = parse_kwargs(ak)
+        if options.get("backend") == "local":
+            from frontier_memory.agents.letta.dream_agent import LettaDreamOptions
+            from frontier_memory.agents.letta.dynamic_dream import worker_models_list
+            from frontier_memory.agents.letta.letta_api import local_endpoints, local_providers
+
+            dream = LettaDreamOptions(allowed_worker_models=options.get("allowed_worker_models"))
+            workers = worker_models_list(dream.allowed_worker_models) or []
+            hosts, _ = local_endpoints(local_providers([model, *workers]), os.getenv)
+            return sorted(hosts)
     if agent in LETTA_AGENTS:
         return [api_host(os.environ.get("LETTA_BASE_URL") or DEFAULT_LETTA_BASE_URL)]
     return PROVIDER_HOSTS.get(model.split("/", 1)[0] if "/" in model else "", [])
@@ -171,7 +186,7 @@ def cmd_generate_memory(args: argparse.Namespace) -> int:
     digest = build_dream_task(args.corpus, task, args.corpus.name)
     agent = MEMORY_AGENTS.get(args.agent, args.agent)
     try:
-        hosts = api_hosts(args.model, args.allow_host, agent=agent)
+        hosts = api_hosts(args.model, args.allow_host, agent=agent, ak=args.ak)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
