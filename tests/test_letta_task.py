@@ -479,3 +479,44 @@ def test_error_ending_run_keeps_usage_without_swallowing_failure(
         context.n_output_tokens,
     ) == (55997, 55992, 328)
     assert context.metadata["frontier_memory_letta"]["usage"]["total_tokens"] == 56325
+
+
+@pytest.mark.parametrize("exit_code, failures, attempts", [(100, 0, 1), (100, 1, 2), (100, 4, 3), (1, 1, 1)])
+def test_install_retries_apt_mirror_failure_before_node(tmp_path, exit_code, failures, attempts):
+    agent = LettaCodeTask(logs_dir=tmp_path, model_name="openai/gpt-6-sol")
+    # Run Harbor's real package checks and error classifier against a fake container.
+    installs = []
+
+    async def execute(command, **kwargs):
+        code = 0
+        output = ""
+        if command.startswith("command -v curl"):
+            code = 1
+        elif command.startswith("for manager"):
+            output = "apt-get"
+        elif "apt-get update" in command:
+            installs.append(command)
+            if len(installs) <= failures:
+                code = exit_code
+        return SimpleNamespace(return_code=code, stdout=output, stderr="Mirror sync in progress?")
+
+    environment = SimpleNamespace(exec=AsyncMock(side_effect=execute))
+    succeeds = attempts > failures
+    with patch.object(asyncio, "sleep", new_callable=AsyncMock) as sleep:
+        if succeeds:
+            asyncio.run(letta_api.install_letta_code(agent, environment, LETTA_CODE_VERSION))
+        else:
+            with pytest.raises(RuntimeError, match=f"exit {exit_code}"):
+                asyncio.run(letta_api.install_letta_code(agent, environment, LETTA_CODE_VERSION))
+    assert len(installs) == attempts
+    assert [c.args[0] for c in sleep.await_args_list] == [5, 15][:attempts - 1]
+    commands = [c.kwargs.get("command", "") for c in environment.exec.await_args_list]
+    assert any("curl -fsSL --retry 5 " in cmd for cmd in commands) is succeeds
+
+
+def test_install_skips_dependencies_when_letta_is_already_pinned():
+    environment = SimpleNamespace(exec=AsyncMock(return_value=SimpleNamespace(stdout=LETTA_CODE_VERSION)))
+    agent = SimpleNamespace(ensure_system_dependencies=AsyncMock(), exec_as_root=AsyncMock())
+    asyncio.run(letta_api.install_letta_code(agent, environment, LETTA_CODE_VERSION))
+    agent.ensure_system_dependencies.assert_not_awaited()
+    agent.exec_as_root.assert_not_awaited()
