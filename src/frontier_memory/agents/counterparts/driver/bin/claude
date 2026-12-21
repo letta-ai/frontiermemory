@@ -1,0 +1,147 @@
+#!/usr/bin/env -S python3 -I
+"""The harness's `claude`: every Claude Code process of the build (reading and consolidation sessions, and the night's
+children) starts through this shim, first on PATH. Container counterpart of the scout's bin/claude.
+
+- Settings come from shim.json beside this file (pipeline.py writes it): the real claude binary, the auth proxy's
+  address, the config, temp and trace folders.
+- No credential ever reaches a Claude Code process. The real one stays in pipeline.py's auth proxy, which runs as root
+  on 127.0.0.1; every Claude Code process runs as the unprivileged build user, talks to the proxy (ANTHROPIC_BASE_URL)
+  and holds only a placeholder of the right kind, which the proxy replaces on the way to the model API.
+- Each session gets its own CLAUDE_CONFIG_DIR; non-essential traffic (telemetry, error reports, update checks) is off,
+  and so is every model fallback (a refused turn stays refused, on the requested model).
+- Web tools: every caller passes --tools (reading: Read,Grep,Glob,Bash; night children: none), so WebSearch and
+  WebFetch are never offered. The shim refuses a call without --tools or with a web tool in it.
+- The night's children run from an empty folder of their own, not the store's folder.
+- Every bun MCP server in --mcp-config is rewritten to `bun --no-install` with the embedder's weights dir and a temp
+  dir and cache: without that, bun looks the weights package up on npm (a host that is not the model API).
+- A night child's argv, stdout (stream-json) and stderr are also written to <trace_dir>/night-children/ (the reading
+  sessions' logs are written by build.py).
+- With dry set, no model is called: each MCP server is started once (initialize + tools/list), the result recorded,
+  and the shim exits 1.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CFG = json.loads((HERE / "shim.json").read_text())
+SESSION = "".join(ch for ch in os.environ.get("SCOUT_SESSION", "night") if ch.isalnum() or ch in "-_") or "night"
+SERVER_ENV = {"COUNTERPARTS_STATIC_WEIGHTS_DIR": CFG["weights"], "TMPDIR": str(Path(CFG["tmp"]) / "tmp"),
+              "BUN_INSTALL_CACHE_DIR": str(Path(CFG["tmp"]) / "bun-cache"), "COUNTERPARTS_REQUIRE_EXPLICIT_DIR": "1"}
+WEB = {"WebSearch", "WebFetch"}
+
+
+def fix_server(srv: dict) -> dict:
+    if Path(str(srv.get("command", ""))).name == "bun":
+        args = list(srv.get("args") or [])
+        if "--no-install" not in args:
+            args.insert(0, "--no-install")
+        srv = {**srv, "args": args, "env": {**(srv.get("env") or {}), **SERVER_ENV}}
+    return srv
+
+
+args = sys.argv[1:]
+if args[:1] in (["--version"], ["-v"]):
+    os.execv(CFG["real_claude"], [CFG["real_claude"], *args])
+if "--tools" not in args:
+    sys.exit("harness shim: refused: no --tools (web tools must never be offered)")
+if WEB & {t.strip() for t in args[args.index("--tools") + 1].split(",")}:
+    sys.exit("harness shim: refused: a web tool is in --tools")
+cfg = {"mcpServers": {}}
+if "--mcp-config" in args:
+    i = args.index("--mcp-config") + 1
+    raw = args[i]
+    cfg = json.loads(raw if raw.lstrip().startswith("{") else Path(raw).read_text())
+    cfg["mcpServers"] = {k: fix_server(v) for k, v in (cfg.get("mcpServers") or {}).items()}
+    args[i] = json.dumps(cfg)
+
+ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE")
+env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+conf_dir = Path(CFG["config_root"]) / SESSION
+conf_dir.mkdir(parents=True, exist_ok=True)
+claude_tmp = Path(CFG["tmp"]) / "claude"
+claude_tmp.mkdir(parents=True, exist_ok=True)
+env.update({"SCOUT_SESSION": SESSION, "CLAUDE_CONFIG_DIR": str(conf_dir), "CLAUDE_CODE_TMPDIR": str(claude_tmp),
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "ANTHROPIC_BASE_URL": CFG["proxy_url"],
+            # A refusal is recorded as a refusal: no silent switch to another model (refusal, overload or access).
+            "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1", "CLAUDE_CODE_NO_MODEL_FALLBACK": "1",
+            "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK": "1",
+            "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1", **SERVER_ENV})
+
+if CFG.get("dry"):
+    if CFG.get("dry_sleep"):  # test hook: a session that stays alive, for the stage-kill test
+        time.sleep(CFG["dry_sleep"])
+    rec = {"session": SESSION, "argv": [a if len(a) < 300 else a[:120] + "..." for a in args], "servers": {}}
+    msgs = ('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},'
+            '"clientInfo":{"name":"dry","version":"0"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
+    for name, srv in cfg["mcpServers"].items():
+        r = subprocess.run([srv["command"], *srv["args"]], input=msgs, capture_output=True, text=True,
+                           env={**{k: v for k, v in env.items() if k in ("PATH", "HOME")}, **(srv.get("env") or {})}, timeout=120)
+        tools = []
+        for line in r.stdout.splitlines():
+            try:
+                o = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if o.get("id") == 2:
+                tools = [t["name"] for t in o["result"]["tools"]]
+        rec["servers"][name] = {"tools": tools, "stderr": r.stderr[-300:]}
+    with open(Path(CFG["trace_dir"]) / "dry-claude.jsonl", "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "dry run: no model called"}))
+    sys.exit(1)
+
+# A placeholder of the credential's kind, so Claude Code speaks the right auth scheme; the proxy swaps it.
+if CFG["auth_kind"] == "oauth":
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = "cp-proxy-placeholder"
+else:
+    env["ANTHROPIC_API_KEY"] = "cp-proxy-placeholder"
+
+# The night's children start in the store's folder, where Counterparts refuses files it does not know
+# (LAYOUT_UNCLASSIFIED); a sandbox or tool that leaves files in its working directory would break the store. So a
+# night child moves to an empty folder of its own, as the scout's shim moved them to the view dir. The MCP server
+# finds its store by COUNTERPARTS_DATA_DIR, not by the working directory.
+if SESSION == "night":
+    d = Path(CFG["tmp"]) / "night-cwd"
+    d.mkdir(parents=True, exist_ok=True)
+    os.chdir(d)
+
+trace = None
+if CFG.get("trace_dir") and SESSION == "night":
+    d = Path(CFG["trace_dir"]) / "night-children"
+    d.mkdir(parents=True, exist_ok=True)
+    trace = d / f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}.jsonl"
+    (d / f"{trace.stem}.argv.json").write_text(json.dumps([a if len(a) < 2000 else a[:2000] + "..." for a in args]))
+
+if trace is None:
+    os.execve(CFG["real_claude"], [CFG["real_claude"], *args], env)
+
+p = subprocess.Popen([CFG["real_claude"], *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, lambda n, _f: p.send_signal(n))
+
+
+def pump_err():
+    with open(trace.with_suffix(".stderr.txt"), "wb") as fe:
+        for chunk in iter(lambda: p.stderr.readline(), b""):
+            fe.write(chunk)
+            sys.stderr.buffer.write(chunk)
+            sys.stderr.buffer.flush()
+
+
+import threading  # noqa: E402
+te = threading.Thread(target=pump_err, daemon=True)
+te.start()
+with open(trace, "wb") as f:
+    for chunk in iter(lambda: p.stdout.readline(), b""):
+        f.write(chunk)
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+code = p.wait()
+te.join(timeout=5)
+sys.exit(code)
