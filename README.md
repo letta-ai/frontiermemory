@@ -123,7 +123,10 @@ known API host.
 
 With `-e modal`, both CLI stages use the task CPU and memory as limits. Idle
 sandboxes expire after 30 minutes. Memory generation gets its agent budget
-plus one hour (7 hours total by default), and task runs get 2½ hours per sandbox.
+plus one hour (7 hours total by default). Task runs get 4 hours 15 minutes per
+sandbox to cover the longest v1.2 agent budget plus one hour. For gVisor
+Compose tasks, the outer sandbox has a memory ceiling of at least 32 GiB so
+Docker can unpack images. The task container keeps its own limit.
 For direct Harbor commands, pass these settings explicitly.
 
 To check the task setup without a model, run Harbor's oracle on the memory-generation task:

@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -138,7 +139,7 @@ def test_cli_modal_path_recovers_startup_before_running_agent(tmp_path, monkeypa
     def harbor(command, dry_run):
         assert command[command.index("--cpus") + 1] == "limit"
         assert command[command.index("--memory") + 1] == "limit"
-        lifetime = 25200 if phase == "generate-memory" else 9000
+        lifetime = 25200 if phase == "generate-memory" else 15300
         assert [command[i + 1] for i, arg in enumerate(command) if arg == "--ek"] == [
             f"sandbox_timeout_secs={lifetime}", "sandbox_idle_timeout_secs=1800",
         ]
@@ -168,7 +169,7 @@ def test_cli_modal_path_recovers_startup_before_running_agent(tmp_path, monkeypa
     assert started[0]._strategy.calls == [("start", False), ("stop", True), ("start", False)]
 
 
-@pytest.mark.parametrize("budget,lifetime", [(5400, 9000), (20700, 24300)])
+@pytest.mark.parametrize("budget,lifetime", [(5400, 9000), (11700, 15300), (20700, 24300)])
 def test_resume_without_sandbox_settings(tmp_path, budget, lifetime):
     (tmp_path / "task.toml").write_text(f"[agent]\ntimeout_sec = {budget}.0\n")
     config = TrialEnvironmentConfig(import_path="frontier_memory.modal:RetryingModalEnvironment")
@@ -209,3 +210,36 @@ def test_limit_requires_a_declared_value_or_override(tmp_path, override):
     assert env._memory_config() == (128, 4096)
     assert env._sandbox_timeout == 7200
     assert env._sandbox_idle_timeout == 600
+
+
+@pytest.mark.parametrize("memory,vm,outer", [
+    (4096, False, (128, 32768)),
+    (8192, False, (128, 32768)),
+    (65536, False, (128, 65536)),
+    (4096, True, (4096, 4096)),
+])
+def test_compose_storage_headroom_preserves_inner_limit(tmp_path, monkeypatch, memory, vm, outer):
+    (tmp_path / "docker-compose.yaml").write_text("services:\n  main:\n    image: alpine:3.22\n")
+    env = EnvironmentFactory.create_environment_from_config(
+        config=TrialEnvironmentConfig(
+            import_path="frontier_memory.modal:RetryingModalEnvironment",
+            cpu_enforcement_policy="limit", memory_enforcement_policy="limit",
+            kwargs={"modal_vm_runtime": vm},
+        ),
+        environment_dir=tmp_path, environment_name="compose", session_id="compose__env",
+        trial_paths=TrialPaths(trial_dir=tmp_path / "trial"),
+        task_env_config=EnvironmentConfig(cpus=2, memory_mb=memory),
+    )
+    assert env._memory_config() == outer
+    assert env._cpu_config() == (0.125, 2)
+    assert env._sandbox_timeout == 15300
+    assert env._sandbox_idle_timeout == 1800
+
+    uploaded = []
+
+    async def capture(local_path, remote_path):
+        uploaded.append(json.loads(local_path.read_text())["services"]["main"])
+
+    monkeypatch.setattr(env, "_sdk_upload_file", capture)
+    asyncio.run(env._strategy._stage_resources_compose_file())
+    assert uploaded == [{"cpus": 2.0, "mem_limit": f"{memory}m"}]

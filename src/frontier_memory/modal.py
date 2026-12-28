@@ -7,6 +7,7 @@ from pathlib import Path
 
 from harbor.environments.modal import ModalEnvironment
 from harbor.models.task.config import EnvironmentConfig
+from harbor.models.trial.config import ResourceMode
 from harbor.models.trial.paths import TrialPaths
 
 
@@ -15,7 +16,8 @@ IDLE_TIMEOUT_SEC = 1800
 
 def sandbox_lifetime(task: Path | None) -> int:
     # Allow an hour for setup, verification and collection beyond the agent budget.
-    budget = 5400
+    # APEX has the longest agent budget in the v1.2 task set.
+    budget = 11700
     if task is not None and (task / "task.toml").is_file():
         config = tomllib.loads((task / "task.toml").read_text())
         budget = config.get("agent", {}).get("timeout_sec", budget)
@@ -40,6 +42,16 @@ class RetryingModalEnvironment(ModalEnvironment):
         if "sandbox_timeout_secs" not in kwargs:
             kwargs["sandbox_timeout_secs"] = sandbox_lifetime(environment_dir.parent)
         super().__init__(environment_dir, environment_name, session_id, trial_paths, task_env_config, **kwargs)
+
+    def _memory_config(self) -> int | tuple[int, int] | None:
+        memory = super()._memory_config()
+        if (self._compose_mode and not self._vm_runtime_enabled
+                and self._memory_resource_mode == ResourceMode.LIMIT and isinstance(memory, tuple)):
+            # gVisor backs /var/lib/docker with a tmpfs half the sandbox ceiling.
+            # Leave room to unpack images without changing the inner Compose limit.
+            request, ceiling = memory
+            return request, max(ceiling, 32768)
+        return memory
 
     async def start(self, force_build: bool) -> None:
         delays = (5, 15)
