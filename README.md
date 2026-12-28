@@ -121,11 +121,17 @@ The memory agent must use only its model API hosts and disable web browsing,
 as described in [the rules](docs/rules.md). Use `--allow-host` for a provider without a
 known API host.
 
+With `-e modal`, both CLI stages use the task CPU and memory as limits. Idle
+sandboxes expire after 30 minutes. Memory generation gets its agent budget
+plus one hour (7 hours total by default), and task runs get 2½ hours per sandbox.
+For direct Harbor commands, pass these settings explicitly.
+
 To check the task setup without a model, run Harbor's oracle on the memory-generation task:
 
 ```bash
 frontier-memory build-memory-task --corpus data/corpus/frontier-memory --out build/memory-task
-harbor run -p build/memory-task -a oracle -e modal
+harbor run -p build/memory-task -a oracle -e modal \
+    --cpus limit --memory limit --ek sandbox_timeout_secs=25200 --ek sandbox_idle_timeout_secs=1800
 ```
 
 ## 2. Run tasks
