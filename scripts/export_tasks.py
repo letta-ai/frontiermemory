@@ -15,6 +15,7 @@ Each released task is the task our results ran on with these changes:
   than our runs used;
 - ``[task] name`` moves under our org (Harbor Hub publishes only under the
   publisher's org), and ``task.toml`` starts with the canary lines;
+- APEX keeps only WORLD_TASK_ID in the agent environment and Compose service;
 - ``README.md`` names the task's upstream source and license;
 - only the files Harbor publishes are kept (``task.toml``, ``instruction.md``,
   ``environment/``, ``tests/``, ``solution/``), so the release matches Hub file
@@ -39,6 +40,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import toml
+import yaml
 from dirhash import dirhash
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -153,6 +156,19 @@ def release_task_toml(text: str, name: str, task: str) -> str:
     return "\n".join(lines) + "\n" + text
 
 
+def restrict_apex_agent(task: Path, config: dict) -> None:
+    """Provider credentials belong to the selected agent adapter and separate grader."""
+    env = config["environment"]["env"]
+    config["environment"]["env"] = {"WORLD_TASK_ID": env["WORLD_TASK_ID"]}
+    # Compose also interpolates host variables independently of task.toml.
+    path = task / "environment/docker-compose.yaml"
+    compose = yaml.safe_load(path.read_text())
+    main = compose["services"]["main"]
+    if "environment" in main:
+        main["environment"] = {k: v for k, v in main["environment"].items() if k == "WORLD_TASK_ID"}
+        path.write_text(yaml.safe_dump(compose, sort_keys=False))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("source", type=Path, help="folder holding one Harbor task per subfolder")
@@ -207,8 +223,13 @@ def main() -> int:
         after = release_task_toml(before, f"{args.org}/{name}", name)
         old, new = tomllib.loads(before), tomllib.loads(after)
         old.setdefault("task", {})["name"] = new["task"]["name"]
+        if SOURCES[name] == APEX:
+            restrict_apex_agent(task, old)
+            after = re.sub(r"(?ms)^\[environment\.env\]\n.*?(?=^\[|\Z)",
+                           lambda _: "[environment.env]\n" + toml.dumps(old["environment"]["env"]) + "\n", after)
+            new = tomllib.loads(after)
         if old != new:
-            print(f"{name}: task.toml changed beyond [task] name", file=sys.stderr)
+            print(f"{name}: task.toml changed beyond permitted release edits", file=sys.stderr)
             return 1
         (task / "task.toml").write_text(after)
         (task / "README.md").write_text(

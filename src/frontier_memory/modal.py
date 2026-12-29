@@ -10,6 +10,8 @@ from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.config import ResourceMode
 from harbor.models.trial.paths import TrialPaths
 
+from frontier_memory.apex import agent_config
+
 
 IDLE_TIMEOUT_SEC = 1800
 
@@ -41,7 +43,7 @@ class RetryingModalEnvironment(ModalEnvironment):
         kwargs.setdefault("sandbox_idle_timeout_secs", IDLE_TIMEOUT_SEC)
         if "sandbox_timeout_secs" not in kwargs:
             kwargs["sandbox_timeout_secs"] = sandbox_lifetime(environment_dir.parent)
-        super().__init__(environment_dir, environment_name, session_id, trial_paths, task_env_config, **kwargs)
+        super().__init__(environment_dir, environment_name, session_id, trial_paths, agent_config(task_env_config), **kwargs)
 
     def _memory_config(self) -> int | tuple[int, int] | None:
         memory = super()._memory_config()

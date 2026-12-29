@@ -190,7 +190,7 @@ def test_docker_has_no_modal_settings(monkeypatch):
     monkeypatch.setattr("frontier_memory.cli.run_harbor", lambda command, dry_run: commands.append(command) or 0)
     assert main(["run-tasks", "--harness", "codex", "-m", "openai/test", "--dry-run"]) == 0
     command, = commands
-    assert command[command.index("-e") + 1] == "docker"
+    assert command[command.index("-e") + 1] == "frontier_memory.apex:TaskDockerEnvironment"
     assert not {"--cpus", "--memory", "--ek"}.intersection(command)
 
 
