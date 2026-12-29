@@ -80,6 +80,8 @@ MODAL_ENVIRONMENT = "frontier_memory.modal:RetryingModalEnvironment"
 
 
 def harbor_environment(env: str | None, task: Path | None = None) -> list[str]:
+    if task is None and env in (None, "docker"):
+        return ["-e", "frontier_memory.apex:TaskDockerEnvironment"]
     if env not in ("modal", MODAL_ENVIRONMENT):
         return ["-e", env or "docker"]
 
